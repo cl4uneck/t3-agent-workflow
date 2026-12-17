@@ -3,6 +3,7 @@
 </h1>
 
 <p align="center">
+  <a href="#set-up-with-your-ai-agent">Set up with AI</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="docs/FIRST_RUN.md">Windows walkthrough</a> &nbsp;·&nbsp;
   <a href="examples/csv-first-row">CSV example</a> &nbsp;·&nbsp;
@@ -14,6 +15,29 @@
 
 > [!IMPORTANT]
 > **Trusted pilot for Windows.** Use synthetic data and a repository you explicitly allow and pin to a commit. The example uses a real T3 server with deterministic checks and a supplied patch. Running arbitrary code requires stronger isolation.
+
+## Set up with your AI agent
+
+**First time here?** Paste this into a coding agent that can read files and run commands on your Windows machine. You can start before cloning. Your agent can set up the demo even if you have no model provider connected to T3.
+
+```text
+Help me set up https://github.com/cl4uneck/t3-agent-workflow on this computer.
+Read AGENTS.md and docs/AI_SETUP.md first. Use my language and ask one question at a time.
+Check my tools, recommend a setup and show me the paths and costs before making changes.
+Start with the synthetic CSV demo in a new isolated profile. Ask before writing or running it.
+Keep my usual T3 profile intact. No paid calls, secrets, signing or approvals on my behalf.
+Verify the result, tell me what is still missing and show me how to resume.
+```
+
+Choose a quick local test or connect an isolated T3 server. On the full demo, the agent stops when **T3 asks you to review the proposal**. You decide whether to continue. The default demo makes no model calls through T3. Your own coding assistant may have its own charges.
+
+You can come back to the same assistant later. Try asking:
+
+- “Resume my CSV demo and show me what T3 is waiting for.”
+- “Set up research only. Keep repository tests off and leave the target unchanged.”
+- “Check which of my T3 models can review independently. Show me the economical settings before saving anything.”
+
+[Agent instructions](docs/AI_SETUP.md) · [Models and budgets](docs/CONFIGURATION.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Manual setup](docs/FIRST_RUN.md)
 
 ## Quick start
 
@@ -48,7 +72,7 @@ You control the handoff between steps. Importing an issue does not start a run. 
 | Mode | Research and review | Setup |
 | --- | --- | --- |
 | `deterministic` | Reproduce the CSV bug and check the candidate with local rules. | Use the [included fixture](examples/csv-first-row) and walkthrough. |
-| `agent` | T3 agents examine the snapshot and review evidence using explicit models. | Configure a separate snapshot project, independent reviewer identities, models and budgets in trusted server policy. |
+| `agent` | T3 agents examine the snapshot and review evidence using explicit models. | Configure the [snapshot project, independent reviewers and budget](docs/CONFIGURATION.md) in trusted server policy. |
 
 ## Inspect the result
 
@@ -100,13 +124,15 @@ node cli/main.ts --help
 | [`cli/`](cli) | Local owner commands |
 | [`paths/`](paths) | Research note and fix proposal formats |
 | [`examples/`](examples) | Synthetic CSV project, issue, tests and patch |
+| [`presets/`](presets) | Optional model budget limits |
+| [`tools/check-policy.mjs`](tools/check-policy.mjs) | Local triage policy check before starting T3 |
 | [`tests/`](tests) | Contract, unit, integration and recovery checks |
 
 For the full suite, install T3 Code 0.1.16 on Windows and put `t3.cmd` on PATH. Run from the repository root.
 
 ```powershell
 Remove-Item Env:SKIP_LIVE_T3 -ErrorAction SilentlyContinue
-node --test --test-concurrency=1 tests/contract.test.mjs tests/m1-core.test.ts tests/m2-queue.test.ts tests/m3-workflows.test.ts tests/m4-executor.test.ts tests/m4-security.test.ts tests/m5-gates.test.ts tests/m6-recovery.test.ts tests/cli.test.ts tests/examples.test.ts
+node --test --test-concurrency=1 tests/contract.test.mjs tests/m1-core.test.ts tests/m2-queue.test.ts tests/m3-workflows.test.ts tests/m4-executor.test.ts tests/m4-security.test.ts tests/m5-gates.test.ts tests/m6-recovery.test.ts tests/cli.test.ts tests/examples.test.ts tests/setup.test.mjs
 ```
 
 The integration tests use isolated T3 profiles and temporary Git repositories. They cover forged approval rejection, signed local application, forced restart, workflow migration and a 24-hour simulation using a virtual clock.

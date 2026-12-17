@@ -35,6 +35,8 @@ export function agentBudget(policy: any, runId: string, limits: any = {}) {
   const maxConcurrency = config.maxConcurrency ?? 2;
   const maxElapsedMs = Math.min(config.maxDurationMs ?? config.maxElapsedMs ?? 5400000, (lim.timeoutSec ?? Infinity) * 1000);
   if (![maxConcurrency, maxElapsedMs].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('invalid agent budget');
+  if (config.maxCostUsd !== undefined && (!Number.isFinite(config.maxCostUsd) || config.maxCostUsd < 0))
+    throw new Error('maxCostUsd must be a finite non-negative number');
   const ledger = new BudgetLedger({ maxCalls, maxElapsedMs, maxCostUsd: config.maxCostUsd });
   const project = policy.projectId;
   let active = 0;

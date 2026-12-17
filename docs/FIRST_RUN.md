@@ -1,5 +1,7 @@
 # First run on Windows
 
+Prefer guided setup? [Give this prompt to your coding agent](../README.md#set-up-with-your-ai-agent). If setup already reached the owner question, [resume the existing run](#6-return-to-a-run).
+
 This guide walks through a local, deterministic CSV example with **manual owner approval**. Use only synthetic data in the demo repository. Keep secrets out and leave the candidate local. This workflow does not provide OS isolation for arbitrary code. The `READY` candidate remains local. See the [CSV example](../examples/csv-first-row/README.md) for its fixture.
 
 You need Windows, Node.js 24, Git, and T3 Code 0.1.16 with `t3.cmd` available on PATH. Clone this repository to `$HOME\t3-agent-workflow`, open PowerShell, and verify `node --version`, `git --version`, and `t3 --version`. No npm installation or build is needed.
@@ -28,7 +30,7 @@ git -C $Target init -b main
 if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the CSV repository.' }
 git -C $Target -c core.autocrlf=false add -A
 if ($LASTEXITCODE -ne 0) { throw 'Could not stage the CSV files.' }
-git -C $Target -c user.name='Synthetic Owner' -c user.email='owner@example.invalid' -c core.autocrlf=false commit -m 'synthetic base'
+git -C $Target -c user.name='Synthetic Owner' -c user.email='owner@example.invalid' -c commit.gpgSign=false -c core.autocrlf=false commit -m 'synthetic base'
 if ($LASTEXITCODE -ne 0) { throw 'Could not commit the CSV baseline.' }
 $BaseSha = (git -C $Target rev-parse HEAD).Trim()
 $Target = (Get-Item -LiteralPath $Target).FullName
@@ -60,12 +62,14 @@ $PolicyFile = Join-Path $State 'config\policy.json'
 [System.IO.File]::WriteAllText($PolicyFile, ($Policy | ConvertTo-Json -Depth 20), [System.Text.UTF8Encoding]::new($false))
 $env:T3_WORKFLOW_STATE_DIR = $State
 $env:T3_WORKFLOW_POLICY_FILE = $PolicyFile
-$Install = node cli/main.ts install --t3-workflows-dir $InstallRoot --json | ConvertFrom-Json
+node tools/check-policy.mjs csv-demo $Target $BaseSha deterministic
+if ($LASTEXITCODE -ne 0) { throw 'Check the synthetic target, SHA and policy.' }
+$Settings = Join-Path $T3Base 'userdata\settings.json'
+$Install = node cli/main.ts install --t3-workflows-dir $InstallRoot --settings-path $Settings --json | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or !$Install.ok -or !$Install.configValid -or !$Install.settingsUnchanged) { throw 'Check the installer output and configuration.' }
 $Install | Select-Object workflowsDir, sourceSha, settingsUnchanged
 $env:T3CODE_WORKFLOWS = $Install.workflowsDir
 $env:T3CODE_HOME = $T3Base
-$Settings = Join-Path $T3Base 'userdata\settings.json'
 ```
 
 Expect `settingsUnchanged: True`, a source SHA, and an `install\workflows` directory. The installer does not enable Workflows. Enable it explicitly in this **new synthetic profile only**. Never overwrite an existing profile's settings.
@@ -104,7 +108,9 @@ $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($f
 t3 workflow list --base-dir $T3Base --json
 ```
 
-Look for `t3_multi_agent_triage` and `t3_multi_agent_fix`. If missing, check the server, the isolated profile setting, and the installed workflows directory. The Node snippets use the project client to preserve JSON quoting. Paste each block in full, including the here-string delimiters.
+**An empty list (`[]`) is expected on first use.** This command lists runs. Exit code 0 with JSON confirms that the server responded. Check that the installer created `triage.ts` and `fix.ts` under `$env:T3CODE_WORKFLOWS` and inspect the server window for loader errors. Reaching the owner question in section 3 verifies triage. The fix workflow is exercised separately in section 4.
+
+The Node snippets use the project client to preserve JSON quoting. Paste each block in full, including the here-string delimiters.
 
 Optionally import one synthetic issue into a training queue. This is separate from the manual issue used below:
 
@@ -162,24 +168,28 @@ Set-Content -LiteralPath (Join-Path $State 'triage-run.txt') -Value $TriRun -Enc
 t3 workflow questions --base-dir $T3Base --json
 ```
 
-Wait for an `owner-proposal` question for `$TriRun`. Repeat only the final questions command to refresh. Inspect `request.data`, including the proposal, SHA, digest, and open questions. Continue only if you accept the goal, `src/csv.ts` scope, tests, limits, and expiry. You may instead choose `research_note_only`, `defer`, or `reject`. Stop after any of those choices. The following block sends the owner's explicit choice:
+Wait for an `owner-proposal` question for `$TriRun`. Repeat only the final questions command to refresh. Inspect `request.data`, including the proposal, SHA, digest, and open questions. Only the owner should run the next block. Enter `proceed_local_approval` only if you accept the goal, `src/csv.ts` scope, tests, limits, and expiry. Enter `research_note_only` to keep the note, `defer` to postpone or `reject` to decline. A research-only run has no proposal and cannot proceed to a fix.
 
 ```powershell
 $env:CSV_TRI_RUN = $TriRun
+$env:CSV_OWNER_CHOICE = Read-Host 'Enter your decision for the reviewed run'
 @'
 import { runT3Async } from './engine/t3-cli.ts';
 const id = process.env.CSV_TRI_RUN;
 const q = JSON.parse((await runT3Async(['workflow','questions','--json'])).stdout)
   .find(x => x.runId === id && x.name === 'owner-proposal');
-if (!q?.request?.data?.proposal) throw Error('No pending proposal');
-const choice = 'proceed_local_approval';
+if (!q?.request?.data) throw Error('No pending owner question');
+const choice = process.env.CSV_OWNER_CHOICE;
+const allowed = ['research_note_only', 'defer', 'reject'];
+if (q.request.data.proposal) allowed.push('proceed_local_approval');
+if (!allowed.includes(choice)) throw Error('Invalid decision for this question');
 await runT3Async(['workflow','signal',JSON.stringify({choice}),'--run',id,'--wait','owner-proposal']);
 '@ | node --input-type=module -
 if ($LASTEXITCODE -ne 0) { throw 'Check the pending owner question and run status.' }
 t3 workflow show $TriRun --base-dir $T3Base --json
 ```
 
-Repeat only `show` until `completed`. In `run.result`, check `route: local_fix_proposal`, `decision: proceed_local_approval`, `writes: 0`, the digest against the question, and `noteMarkdown`. This choice does not authorize a write.
+Repeat only `show` until `completed`. Check `run.result.decision`, `writes: 0` and `noteMarkdown`. Stop here for `research_note_only`, `defer` or `reject`. Continue only for `route: local_fix_proposal`, `decision: proceed_local_approval` and a digest matching the reviewed question. This choice does not authorize a write.
 
 ## 4. Prepare and manually approve the candidate
 
@@ -264,7 +274,7 @@ For `UNKNOWN`, `CONFLICT`, `WRITES_FROZEN`, or a mismatch, stop further writes a
 
 ## 6. Return to a run
 
-To restart the server later, restore the same profile and policy in the first window:
+If the server has stopped, restore the same profile and policy in the first window. Use your actual root and port. Skip this block if the same server is still running.
 
 ```powershell
 $Root = Join-Path $env:USERPROFILE 't3-synthetic-first-run'
@@ -275,11 +285,13 @@ $env:T3_WORKFLOW_POLICY_FILE = Join-Path $env:T3_WORKFLOW_STATE_DIR 'config\poli
 t3 serve --base-dir $env:T3CODE_HOME --port 43127 --host 127.0.0.1 --no-browser
 ```
 
-In the second window, repeat the environment setup block in section 2, then read the saved run IDs and results:
+In the second window, repeat the environment setup block in section 2 with the same root, then read the saved run IDs and results. If triage is waiting for you, inspect the matching question and return to the owner decision in section 3. Skip the triage start block.
 
 ```powershell
 $TriRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'triage-run.txt')
-$FixRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'fix-run.txt')
 t3 workflow show $TriRun --base-dir $T3Base --json
-t3 workflow show $FixRun --base-dir $T3Base --json
+if (Test-Path -LiteralPath (Join-Path $State 'fix-run.txt')) {
+  $FixRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'fix-run.txt')
+  t3 workflow show $FixRun --base-dir $T3Base --json
+}
 ```
