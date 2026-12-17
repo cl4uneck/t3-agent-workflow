@@ -1,0 +1,12 @@
+diff --git a/src/csv.ts b/src/csv.ts
+--- a/src/csv.ts
++++ b/src/csv.ts
+@@ -1,6 +1,5 @@
+ export function parseCsv(input: string, options: { hasHeader?: boolean } = {}): string[][] {
+-  const text = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
++  const text = input.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+   const lines = text.split('\n').filter((line, i, all) => line.length > 0 || i < all.length - 1)
+-  // Deliberate defect: headerless files lose their first row; BOM stays in the first cell.
+-  const data = options.hasHeader === false ? lines.slice(1) : lines.slice(1)
++  const data = options.hasHeader === true ? lines.slice(1) : lines
+   return data.map(line => {

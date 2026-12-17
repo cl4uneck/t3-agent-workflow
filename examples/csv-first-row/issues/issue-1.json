@@ -1,0 +1,9 @@
+{
+  "url": "https://github.com/example/csv-importer/issues/1",
+  "id": 1,
+  "title": "Импорт CSV не сохраняет первую строку",
+  "state": "open",
+  "body": "При импорте UTF-8 CSV без заголовка первая запись пропадает.\n\nSynthetic test case: input `Ada,42\\nLin,37\\n` with default options must return two rows, preserving `Ada,42`.",
+  "labels": ["bug", "safe-example"],
+  "synthetic": true
+}

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="312" viewBox="0 0 1200 312" role="img" aria-labelledby="title desc">
+  <title id="title">T3 Multi-Agent Workflow</title>
+  <desc id="desc">An issue branches into two investigations. They join at a signed owner approval before a local candidate is checked.</desc>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".32">
+      <stop stop-color="#0b1221"/><stop offset=".62" stop-color="#111b32"/><stop offset="1" stop-color="#122b36"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#aa9aff"/><stop offset="1" stop-color="#54dccd"/>
+    </linearGradient>
+    <pattern id="points" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.15" fill="#b9d4ff" opacity=".19"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="312" rx="23"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="312" fill="url(#base)"/>
+    <path fill="url(#points)" d="M680 0h520v312H680z"/>
+    <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+      <g transform="translate(56 61)" fill="none" stroke="#6cead3" stroke-width="3.4">
+        <path d="M0 0h28M14 0v24M24 9h8a4 4 0 0 1 0 8h-5m5 0a4 4 0 0 1 0 8h-8"/>
+      </g>
+      <text x="112" y="80" fill="#83edda" font-size="17" font-weight="600" letter-spacing="3">CODE WORKFLOWS</text>
+      <text x="52" y="165" fill="#f7f9ff" font-size="54" font-weight="700" letter-spacing="-1.9">T3 Multi-Agent Workflow</text>
+      <text x="56" y="220" fill="#c1d0e4" font-size="25">Investigate in parallel. Approve a local fix.</text>
+    </g>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M712 156h29c43 0 26-78 77-78h49c58 0 36 78 89 78h153M712 156h29c43 0 26 78 77 78h49c58 0 36-78 89-78" stroke="#101e32" stroke-width="13"/>
+      <path d="M712 156h29c43 0 26-78 77-78h49c58 0 36 78 89 78h153M712 156h29c43 0 26 78 77 78h49c58 0 36-78 89-78" stroke="url(#trail)" stroke-width="3.5"/>
+      <g stroke="#b4a7ff" stroke-width="3">
+        <circle cx="712" cy="156" r="19" fill="#201f42"/>
+        <circle cx="712" cy="156" r="5" fill="#b4a7ff"/>
+        <rect x="814" y="49" width="58" height="58" rx="16" fill="#202942"/>
+        <circle cx="840" cy="75" r="10"/><path d="m848 83 8 8"/>
+        <rect x="814" y="205" width="58" height="58" rx="16" fill="#202942"/>
+        <path d="M831 244v-10m12 10v-21m12 21v-16"/>
+      </g>
+      <g stroke="#79e9d9" stroke-width="3">
+        <rect x="952" y="119" width="74" height="74" rx="21" fill="#11353d"/>
+        <rect x="975" y="152" width="28" height="22" rx="5"/>
+        <path d="M980 152v-7a9 9 0 0 1 18 0v7m-9 9v4"/>
+        <circle cx="1110" cy="156" r="41" opacity=".17"/>
+        <circle cx="1110" cy="156" r="29" fill="#79e9d9"/>
+        <path d="m1098 156 8 8 16-17" stroke="#0e323b" stroke-width="4.5"/>
+      </g>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+* text=auto
+*.ts text eol=lf
+*.mjs text eol=lf
+*.csv text eol=lf
+*.patch text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
