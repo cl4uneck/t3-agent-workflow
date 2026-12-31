@@ -171,7 +171,7 @@ export interface CalibrationResult {
 
 /**
  * Калибровка на 20 обучающих парах, проверка на 10 тестовых.
- * При равенстве F1 выбирается порог, ближайший к 0,75.
+ * При равенстве F1 выбирается порог, ближайший к 0,75 (гипотеза плана).
  */
 export function calibrateThreshold(
   trainPairs: readonly LabeledPair[],

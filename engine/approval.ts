@@ -52,7 +52,7 @@ export function signApprovalClaim(claim: ApprovalClaim, privateKeyPem: string): 
 }
 
 export function verifyApprovalClaim(signed: SignedApprovalClaim, publicKeyPem: string, expected: ApprovalExpectation, nowMs: number, opts: VerifyOptions = {}): ApprovalVerdict {
-  // Reject future-issued approvals unless a positive, finite clock skew is explicitly allowed.
+  // PLAN §3.2 forbids early approval: default clock skew is 0 and only a positive, finite skew relaxes it.
   const skew = opts.skewMs ?? 0;
   const no = (reason: ApprovalRejection): ApprovalVerdict => ({ ok: false, reason });
   if (!Number.isFinite(nowMs)) return no('malformed');

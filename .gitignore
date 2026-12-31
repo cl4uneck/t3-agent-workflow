@@ -13,6 +13,6 @@ Thumbs.db
 *.tmp
 *.temp
 
-.t3-orchestration/
 *.mp4
-witness.json
+dist/
+.t3-orchestration/

@@ -65,7 +65,7 @@ function approveFlags(stateDir: string, over: Record<string, string> = {}): { st
     '--action', over.action ?? 'apply_local_patch',
     '--ttl-sec', over.ttlSec ?? '3600',
     '--unsafe-raw-digest',
-    '--owner', over.owner ?? 'fixture-owner',
+    '--owner', over.owner ?? 'synthetic-owner',
     '--state-dir', stateDir,
     '--json',
   ]
@@ -196,7 +196,7 @@ test('approve: owner signs an Ed25519 claim, records it in SQLite, and never pri
     const proposalFile = path.join(root, 'proposal.json')
     fs.writeFileSync(proposalFile, JSON.stringify(proposal))
     const expectedDigest = computeProposalDigest(proposal)
-    const pRes = runCli(['approve', '--proposal', proposalFile, '--run-id', 'run-2', '--nonce', 'nonce-2', '--ttl-sec', '1800', '--state-dir', stateDir, '--json'])
+    const pRes = runCli(['approve', '--proposal', proposalFile, '--digest', expectedDigest, '--run-id', 'run-2', '--nonce', 'nonce-2', '--ttl-sec', '1800', '--state-dir', stateDir, '--json'])
     assert.equal(pRes.status, 0, pRes.stderr)
     const pOut = parseJson(pRes)
     assert.equal(pOut.source, 'proposal')

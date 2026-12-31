@@ -1,4 +1,6 @@
-import { canonicalJson, sha256Hex } from './canonical.ts'
+import { canonicalJson, computeProposalDigest, sha256Hex } from './canonical.ts'
+import { revisionPatchBinding } from './patch-binding.ts'
+import type { ProposalRevision } from './types.ts'
 import { isCommit, isHash } from './candidate.ts'
 import { transition } from './state-machine.ts'
 import { isTrustedCollector } from './types.ts'
@@ -8,7 +10,7 @@ type Binding = { digest: string; candidateSha: string; patchHash: string; genera
 type Suite = Binding & { suiteId: string; runnerToolSha256: string; exitCode: number; complete: boolean; total: number; passed: number; failed: number; skipped: number; executedTests: { name: string; status: string }[] }
 type SuiteExpected = Binding & { suiteId: string; runnerToolSha256: string; requiredTests: string[] }
 type Review = Binding & { auditId: string; reviewerId: string; reviewerModelFamily: string; verdict: string; findings: unknown[]; evidenceSummary: string }
-type ReviewExpected = Binding & { auditId: string; authorId: string; authorModelFamily: string; requireCrossFamily: boolean }
+type ReviewExpected = Binding & { auditId: string; authorId: string; authorModelFamily: string; requireCrossFamily: boolean; proposal?: ProposalRevision }
 function bindingValid(r: Binding, e: Binding): boolean { return isHash(e.digest) && r.digest === e.digest && isHash(e.patchHash) && r.patchHash === e.patchHash && isCommit(e.candidateSha) && r.candidateSha === e.candidateSha && e.generation === 1 && r.generation === 1 }
 function reportHash(report: unknown): string { return sha256Hex(canonicalJson(report)) }
 export function verifyTestSuiteReport(report: Suite, expected: SuiteExpected, collectorProvenance?: CollectorProvenance): { accepted: boolean; reasons: string[]; event?: StateMachineEvent | null } {
@@ -27,6 +29,14 @@ export function verifyIndependentReviewReport(report: Review, expected: ReviewEx
   const reasons: string[] = []
   if (!report || !expected || !bindingValid(report, expected)) return { accepted: false, reasons: ['binding mismatch'], event: null }
   if (!expected.auditId || report.auditId !== expected.auditId) reasons.push('audit mismatch')
+  if (expected.proposal) {
+    try {
+      const binding = revisionPatchBinding(expected.proposal)
+      if (computeProposalDigest(expected.proposal) !== expected.digest || (binding && binding.patchHash !== expected.patchHash))
+        reasons.push('proposal binding mismatch')
+      if (binding) expected = { ...expected, authorId: binding.authorId, authorModelFamily: binding.authorModelFamily, requireCrossFamily: true }
+    } catch { reasons.push('invalid patch binding') }
+  }
   if (reasons.length) return { accepted: false, reasons, event: null }
   const norm = (v: unknown) => typeof v === 'string' ? v.normalize('NFC').trim().toLowerCase() : ''
   if (!norm(expected.authorId) || !norm(report.reviewerId) || norm(report.reviewerId) === norm(expected.authorId)) reasons.push('reviewer not independent')

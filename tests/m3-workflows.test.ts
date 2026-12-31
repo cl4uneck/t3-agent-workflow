@@ -1,6 +1,7 @@
 import { audit14Cases, cycle16Cases, cycle16MatrixCases, cycle17Cases, cycle18Cases, cycle19Cases, cycle20Cases, cycle21Cases, cycle22Cases } from './a14-cases.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { resolveRealNode } from '../engine/node-runtime.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -107,14 +108,7 @@ const E2E_AUTHOR_ID = 'e2e-fixture-author';
 const E2E_AUTHOR_MODEL_FAMILY = 'e2e-fixture-model';
 
 /** The T3 server may be an Electron binary; child Node processes must use a real `node`. */
-function resolveNodeForTest(): string {
-  if (!(process.versions as Record<string, string | undefined>).electron) return process.execPath;
-  for (const dir of String(process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    const c = path.join(dir, 'node.exe');
-    if (fs.existsSync(c)) return c;
-  }
-  return process.execPath;
-}
+function resolveNodeForTest(): string { return resolveRealNode(); }
 
 /** Resolves the installed T3 launcher like engine/t3-cli.ts: a .cmd wrapper is parsed into the direct exe + bin.mjs. */
 export function resolveT3Launcher(): { exe: string; bin: string; cmd: string } {
@@ -125,6 +119,16 @@ export function resolveT3Launcher(): { exe: string; bin: string; cmd: string } {
     for (const ext of exts) { const p = path.join(dir, `t3${ext}`); if (fs.existsSync(p)) candidates.push(p); }
   }
   for (const c of candidates) {
+    // POSIX: the installed `t3` is a shell launcher `exec '<binary>' "$@"` (or the binary itself).
+    if (process.platform !== 'win32') {
+      try {
+        const text = fs.readFileSync(c).subarray(0, 4096).toString('utf8');
+        const m = /^exec\s+'([^'\n]+)'\s+"\$@"\s*$/m.exec(text);
+        const exe = m ? m[1] : (text.startsWith('\x7fELF') ? c : '');
+        if (exe && fs.existsSync(exe)) return { exe, bin: '', cmd: c };
+      } catch { /* try next candidate */ }
+      continue;
+    }
     try {
       const { executable, script } = parseWindowsLauncher(fs.readFileSync(c, 'utf8'));
       const resolve = (s: string) => s.replace(/%~dp0/gi, path.dirname(c) + path.sep);
@@ -289,6 +293,7 @@ test('live isolated T3 0.1.16 E2E: triage -> forged refs blocked -> owner Ed2551
     const env: NodeJS.ProcessEnv = {};
     for (const k of ['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP']) if (process.env[k] !== undefined) env[k] = process.env[k];
     env.USERPROFILE = home;
+    if (process.platform !== 'win32') env.HOME = home;
     env.APPDATA = path.join(home, 'appdata');
     env.LOCALAPPDATA = path.join(home, 'local');
     env.ELECTRON_RUN_AS_NODE = '1';
@@ -301,7 +306,7 @@ test('live isolated T3 0.1.16 E2E: triage -> forged refs blocked -> owner Ed2551
     return env;
   };
   const runT3 = (args: string[], timeout = 60_000): { status: number | null; stdout: string; stderr: string } => {
-    const r = spawnSync(launcher.exe, [launcher.bin, ...args], { env: t3env(), encoding: 'utf8', timeout, windowsHide: true, shell: false, maxBuffer: 16 * 1024 * 1024 });
+    const r = spawnSync(launcher.exe, [...(launcher.bin ? [launcher.bin] : []), ...args], { env: t3env(), encoding: 'utf8', timeout, windowsHide: true, shell: false, maxBuffer: 16 * 1024 * 1024 });
     return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
   };
   const startRun = (name: string, payload: unknown, key: string): string => {
@@ -366,7 +371,7 @@ test('live isolated T3 0.1.16 E2E: triage -> forged refs blocked -> owner Ed2551
 
   const out = fs.openSync(path.join(root, 'serve.out.log'), 'a');
   const err = fs.openSync(path.join(root, 'serve.err.log'), 'a');
-  const boot = (port: number) => spawn(launcher.exe, [launcher.bin, 'serve', '--base-dir', home, '--port', String(port), '--host', '127.0.0.1', '--no-browser'], { env: t3env(), stdio: ['ignore', out, err], windowsHide: true, shell: false });
+  const boot = (port: number) => spawn(launcher.exe, [...(launcher.bin ? [launcher.bin] : []), 'serve', '--base-dir', home, '--port', String(port), '--host', '127.0.0.1', '--no-browser'], { env: t3env(), stdio: ['ignore', out, err], windowsHide: true, shell: false, detached: process.platform !== 'win32' });
   type Server = ReturnType<typeof boot>;
   const spawnedPids: Array<{ pid: number; server: Server }> = [];
   const running = (server: Server) => server.exitCode === null && server.signalCode === null;
@@ -375,7 +380,7 @@ test('live isolated T3 0.1.16 E2E: triage -> forged refs blocked -> owner Ed2551
     const killTree = () => {
       if (process.platform === 'win32') {
         spawnSync('taskkill', ['/PID', String(server.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
-      } else server.kill('SIGKILL');
+      } else { try { process.kill(-server.pid!, 'SIGKILL'); } catch { server.kill('SIGKILL'); } }
     };
     const start = Date.now();
     killTree();

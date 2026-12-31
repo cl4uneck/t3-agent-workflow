@@ -337,7 +337,7 @@ export interface IngestorOptions {
   token?: string
   baseUrl?: string
   perPage?: number
-  /** Максимальное число попыток безопасного GET (по умолчанию 3). */
+  /** максимум ПОПЫТОК безопасного GET (по умолчанию 3, соответствует плану) */
   maxAttempts?: number
   /** предохранитель: максимум страниц за один sync (по умолчанию 1000) */
   maxPages?: number

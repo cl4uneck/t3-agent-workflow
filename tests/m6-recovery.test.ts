@@ -100,7 +100,7 @@ test('Чистая Установка Т3 Пробелы: copied Windows Unicode
   const opened: InstanceType<typeof TrustedExecutor>[] = [];
   try {
     fs.mkdirSync(app, { recursive: true });
-    for (const item of ['triage.ts', 'engine', 'paths', 'examples/csv-first-row']) fs.cpSync(path.join(process.cwd(), item), path.join(app, item), { recursive: true });
+    for (const item of ['triage.ts', 'engine', 'isolation', 'paths', 'examples/csv-first-row']) fs.cpSync(path.join(process.cwd(), item), path.join(app, item), { recursive: true });
     const configUrl = pathToFileURL(path.join(app, 'triage.ts')).href;
     const copiedExecutorUrl = pathToFileURL(path.join(app, 'engine', 'executor.ts')).href;
     const [{ loadAndValidateConfig }, copiedExecutor] = await Promise.all([import(configUrl), import(copiedExecutorUrl)]);
@@ -302,21 +302,29 @@ function orphanProbeScript(base: string): string {
   const escaped = base.replace(/'/g, "''");
   return `$base = '${escaped}'; Get-CimInstance Win32_Process | Where-Object { $_.ProcessName -notmatch 'powershell' -and $_.CommandLine -and $_.CommandLine.Contains($base) } | ForEach-Object { $_.ProcessId }`;
 }
-function orphanProbe(script: string): string {
+function orphanProbe(script: string, base?: string): string {
+  if (process.platform !== 'win32') {
+    // POSIX: scan /proc/<pid>/cmdline for any live process that still references the isolated base.
+    const hits: string[] = [];
+    for (const pid of fs.readdirSync('/proc').filter(n => /^\d+$/.test(n) && Number(n) !== process.pid)) {
+      try { if (fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(base as string)) hits.push(pid); } catch { /* exited */ }
+    }
+    return hits.join('\n');
+  }
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).trim();
 }
 
-test('T3 0.1.16 isolated server survives a forced restart and CLI keeps isolated workflow arguments', async (t) => {
+test('T3 0.1.16+ isolated server survives a forced restart and CLI keeps isolated workflow arguments', async (t) => {
   // The T3 CLI serves through its own Electron binary; keep this live process isolated and always reap it.
   const launcher = discoverT3Launcher();
-  if (!launcher) { t.skip('T3 Code 0.1.16 launcher is not installed (set T3CODE_LAUNCHER_PATH or add t3.cmd to PATH)'); return; }
+  if (!launcher) { t.skip('T3 Code 0.1.16+ launcher is not installed (set T3CODE_LAUNCHER_PATH or add t3.cmd to PATH)'); return; }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm6-t3-'));
   const baseDir = path.join(root, 'server-data'); const t3Home = path.join(baseDir, 'userdata');
   let server: ReturnType<typeof spawn> | undefined;
   try {
     const resolved = resolveT3Launcher({ executable: launcher });
     const packageResult = execFileSync(resolved.executable, [...resolved.prefix, '--version'], { encoding: 'utf8', windowsHide: true });
-    assert.match(packageResult, /0\.1\.16/);
+    assert.match(packageResult, /\bv?0\.1\.(?:1[6-9]|[2-9]\d)\b/);
     const port = await new Promise<number>((resolve, reject) => {
       const probe = net.createServer();
       probe.once('error', reject);
@@ -398,7 +406,7 @@ if (typeof (globalThis as any).T3 !== 'undefined') {
     let serverOutput = '';
     const boot = () => {
       cleanServerOwner();
-      const child = spawn(resolved.executable, startArgs, { env: t3env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false });
+      const child = spawn(resolved.executable, startArgs, { env: t3env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, detached: process.platform !== 'win32' });
       child.stdout?.on('data', chunk => { serverOutput = (serverOutput + String(chunk)).slice(-4000); });
       child.stderr?.on('data', chunk => { serverOutput = (serverOutput + String(chunk)).slice(-4000); });
       return child;
@@ -462,33 +470,33 @@ if (typeof (globalThis as any).T3 !== 'undefined') {
       assert.fail(`run ${runId} did not reach expected state`);
     };
     const kill = (child: ReturnType<typeof spawn>) => {
-      if (!child.pid || child.exitCode !== null) return;
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
       if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      else child.kill('SIGKILL');
+      else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
     };
     const waitForExitAndRelease = async (child: ReturnType<typeof spawn>) => {
       const pid = child.pid;
       const deadline = Date.now() + 30_000;
-      while (child.exitCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
-      assert.notEqual(child.exitCode, null, 'isolated server process did not exit after taskkill');
+      while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+      assert.ok(child.exitCode !== null || child.signalCode !== null, 'isolated server process did not exit after taskkill');
       if (process.platform === 'win32' && pid) {
         while (Date.now() < deadline) {
           try { process.kill(pid, 0); await new Promise(resolve => setTimeout(resolve, 100)); }
           catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') break; throw error; }
         }
       }
-      if (process.platform === 'win32') {
+      {
         const script = orphanProbeScript(baseDir);
         while (Date.now() < deadline) {
-          const matches = orphanProbe(script);
+          const matches = orphanProbe(script, baseDir);
           if (!matches) break;
           await new Promise(resolve => setTimeout(resolve, 100));
         }
-        const remaining = orphanProbe(script);
+        const remaining = orphanProbe(script, baseDir);
         assert.equal(remaining, '', `T3 server processes still reference isolated base directory: ${remaining}`);
       }
       if (process.platform === 'win32') await new Promise(resolve => setTimeout(resolve, 1000));
-      assert.equal(child.exitCode === null, false, 'server process must be fully exited before restart');
+      assert.equal(child.exitCode === null && child.signalCode === null, false, 'server process must be fully exited before restart');
       // The isolated home belongs only to this test. Clear ownership/runtime records left
       // behind by a killed server after its process tree has exited and SQLite handles settle,
       // then wait briefly and confirm nothing reappeared before the next server boot.
@@ -517,12 +525,12 @@ if (typeof (globalThis as any).T3 !== 'undefined') {
     let cleanupError: unknown;
     // Reap ONLY this test's spawned process tree, never anything outside it.
     try {
-      if (server?.pid && server.exitCode === null) {
+      if (server?.pid && server.exitCode === null && server.signalCode === null) {
         if (process.platform === 'win32') { try { execFileSync('taskkill', ['/PID', String(server.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch { /* process may have exited */ } }
-        else { server.kill('SIGKILL'); }
+        else { try { process.kill(-server.pid, 'SIGKILL'); } catch { server.kill('SIGKILL'); } }
         const pid = server.pid;
         const deadline = Date.now() + 30_000;
-        while (server.exitCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+        while (server.exitCode === null && server.signalCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
         if (process.platform === 'win32' && pid) {
           while (Date.now() < deadline) {
             try { process.kill(pid, 0); await new Promise(resolve => setTimeout(resolve, 100)); }
@@ -531,7 +539,7 @@ if (typeof (globalThis as any).T3 !== 'undefined') {
         }
         // Give the killed tree a moment to release SQLite/journal file handles.
         await new Promise(resolve => setTimeout(resolve, 1000));
-        const remaining = orphanProbe(orphanProbeScript(baseDir));
+        const remaining = orphanProbe(orphanProbeScript(baseDir), baseDir);
         assert.equal(remaining, '', `T3 server processes still reference isolated base directory: ${remaining}`);
       }
     } catch (error) { cleanupError = error; }

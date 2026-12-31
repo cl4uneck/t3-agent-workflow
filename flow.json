@@ -1,0 +1,8 @@
+{
+  "name": "t3-multi-agent-workflow",
+  "version": "1.7.0",
+  "schemaVersion": 1,
+  "profileSchemaVersion": 1,
+  "teamSchemaVersion": 1,
+  "testedWith": { "node": ["24.21.0", "24.24.0"], "t3": ["0.1.16"] }
+}

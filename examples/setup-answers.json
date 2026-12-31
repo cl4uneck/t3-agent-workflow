@@ -1,0 +1,25 @@
+{
+  "method": "agent",
+  "project": {
+    "id": "my-project",
+    "mode": "solo",
+    "repo": "<absolute path to a Git checkout you are allowed to analyse>",
+    "sha": "<full 40-character commit SHA, or omit to use HEAD>",
+    "allowedPaths": ["src/"],
+    "blockedPaths": ["secrets/"],
+    "snapshotPaths": ["src/", "tests/"],
+    "actions": ["propose", "research_note", "apply_local_patch"],
+    "testSuites": ["unit"],
+    "limits": { "maxCalls": 4, "maxDurationMs": 300000, "maxConcurrency": 4, "approvalTtlSec": 3600 }
+  },
+  "testSuites": {
+    "unit": {
+      "command": "node",
+      "args": ["--test", "--test-reporter=tap", "tests/unit.test.ts"],
+      "entrypoint": "tests/unit.test.ts",
+      "timeoutMs": 60000,
+      "maxOutputBytes": 1000000,
+      "requiredTests": ["<exact test name 1>", "<exact test name 2>"]
+    }
+  }
+}

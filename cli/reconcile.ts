@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import { createPublicKey } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { verifyAndRestoreJournal, signFencingProof, assertSafePathNoSymlinks, readOwnerPrivateKeySafe } from '../engine/executor.ts'
+import { createEncryptedBackup, restoreEncryptedBackup, generateBackupKeyFile, readBackupWitness, validateBackupPaths } from '../engine/backup-crypto.ts'
 import type { CliContext } from './main.ts'
 
 function formatRestore(d: Record<string, unknown>): string {
@@ -22,6 +23,27 @@ function formatRestore(d: Record<string, unknown>): string {
 }
 
 export async function reconcile(ctx: CliContext): Promise<number> {
+  if (ctx.has('encrypted-backup')) {
+    if (ctx.has('witness-out') && !ctx.value('witness-out').trim()) return ctx.error('INVALID_WITNESS', 'witness output path must not be empty')
+    const stateDir = ctx.stateDir()
+    const destFile = path.resolve(ctx.value('encrypted-backup'))
+    const keyFile = path.resolve(ctx.value('backup-key-file', { required: true }))
+    const rel = path.relative(stateDir, keyFile)
+    if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) return ctx.error('BACKUP_KEY_INSIDE_STATE', 'backup key must be outside the state directory')
+    try {
+      validateBackupPaths({ stateDir, destFile, keyFile, witnessOutFile: ctx.value('witness-out') || undefined })
+      if (ctx.flag('generate-backup-key')) generateBackupKeyFile(keyFile)
+      const j = ctx.openJournal()
+      try {
+        const r = await createEncryptedBackup({ stateDir, exec: j.exec, destFile, keyFile, witnessOutFile: ctx.value('witness-out') || undefined })
+        return ctx.report({ mode: 'encrypted-backup', ...r })
+      } finally { j.exec.close() }
+    } catch (e) {
+      const code = e instanceof Error ? e.message : ''
+      if (['UNSAFE_DESTINATION', 'BACKUP_KEY_INVALID', 'BACKUP_KEY_INSIDE_STATE', 'BACKUP_INTEGRITY_FAILED'].includes(code)) return ctx.error(code, code)
+      throw e
+    }
+  }
   if (ctx.has('backup')) {
     const dest = path.resolve(ctx.value('backup'))
     const j = ctx.openJournal()
@@ -36,16 +58,21 @@ export async function reconcile(ctx: CliContext): Promise<number> {
     }
   }
 
-  if (ctx.has('restore-check')) {
-    const snapshotPath = path.resolve(ctx.value('restore-check'))
+  if (ctx.has('restore-check') || ctx.has('restore-encrypted')) {
+    const encrypted = ctx.has('restore-encrypted')
+    const snapshotPath = path.resolve(ctx.value(encrypted ? 'restore-encrypted' : 'restore-check'))
     const restoreDir = path.resolve(ctx.value('restore-dir', { required: true }))
     try { assertSafePathNoSymlinks(restoreDir) } catch { return ctx.error('UNSAFE_DESTINATION', 'unsafe restore directory') }
     const targetDb = path.join(restoreDir, 'journal.db')
     if (fs.existsSync(targetDb)) return ctx.error('RESTORE_TARGET_EXISTS', 'restore target journal.db already exists')
-    let witness: { checkpointSeq: number; auditHeadHash: string; stateCommitmentHash?: string } | undefined
+    let witness: { checkpointSeq: number; auditHeadHash: string; stateCommitmentHash?: string; runJournalHeadHash?: string | null; bundleSha256?: string } | undefined
     const witnessFile = ctx.value('witness-file')
+    const keyFile = encrypted ? path.resolve(ctx.value('backup-key-file', { required: true })) : ''
+    if (encrypted && ctx.has('witness-file') && !witnessFile) return ctx.error('INVALID_WITNESS', 'missing witness file')
     if (witnessFile) {
-      try { witness = JSON.parse(fs.readFileSync(path.resolve(witnessFile), 'utf8')) } catch { return ctx.error('INVALID_WITNESS', 'witness file is invalid') }
+      try {
+        witness = encrypted ? readBackupWitness(witnessFile, snapshotPath, keyFile) : JSON.parse(fs.readFileSync(path.resolve(witnessFile), 'utf8'))
+      } catch { return ctx.error('INVALID_WITNESS', 'witness file is invalid') }
     }
     const seqText = ctx.value('witness-seq')
     const hashText = ctx.value('witness-hash')
@@ -56,6 +83,30 @@ export async function reconcile(ctx: CliContext): Promise<number> {
     if (stateHash && !/^[0-9a-f]{64}$/.test(stateHash)) return ctx.error('INVALID_WITNESS', 'invalid witness state hash')
     if (witness && stateHash && stateHash !== witness.stateCommitmentHash) return ctx.error('INVALID_WITNESS', 'witness state hash disagrees')
     if (witness && ((ctx.has('witness-seq') && (!/^\d+$/.test(seqText) || Number(seqText) !== seq)) || (ctx.has('witness-hash') && hashText !== expectedHash))) return ctx.error('INVALID_WITNESS', 'witness file and explicit witness values disagree')
+    if (encrypted) {
+      const stateCommitmentHash = witness?.stateCommitmentHash ?? stateHash
+      const headText = ctx.value('witness-run-head')
+      const runJournalHeadHash = ctx.has('witness-run-head') ? (headText === 'null' ? null : headText) : witness?.runJournalHeadHash
+      const bundleSha256 = ctx.has('witness-bundle-sha256') ? ctx.value('witness-bundle-sha256') : witness?.bundleSha256
+      if (!stateCommitmentHash || (ctx.has('witness-state-hash') && !stateHash) ||
+          (runJournalHeadHash !== null && !/^[0-9a-f]{64}$/.test(runJournalHeadHash ?? '')) ||
+          !/^[0-9a-f]{64}$/.test(bundleSha256 ?? '') ||
+          (witness && (witness.runJournalHeadHash !== runJournalHeadHash || witness.bundleSha256 !== bundleSha256))) {
+        return ctx.error('INVALID_WITNESS', 'missing or conflicting encrypted backup witness fields')
+      }
+      try {
+        const r = restoreEncryptedBackup({ bundleFile: snapshotPath, restoreDir, keyFile, witness: {
+          checkpointSeq: seq, auditHeadHash: expectedHash, stateCommitmentHash, runJournalHeadHash, bundleSha256,
+        } })
+        return ctx.report({ mode: 'restore-encrypted', ...r })
+      } catch (e) {
+        const code = e instanceof Error ? e.message : ''
+        if (code === 'WITNESS_MISMATCH' && e instanceof Error && 'rollbackDetected' in e && 'writesFrozen' in e)
+          return ctx.error(code, code, { rollbackDetected: e.rollbackDetected, writesFrozen: e.writesFrozen })
+        if (['UNSAFE_DESTINATION', 'BACKUP_KEY_INVALID', 'BACKUP_KEY_INSIDE_STATE', 'BACKUP_INTEGRITY_FAILED', 'RESTORE_TARGET_EXISTS', 'WITNESS_MISMATCH', 'INVALID_WITNESS'].includes(code)) return ctx.error(code, code)
+        throw e
+      }
+    }
     let r: ReturnType<typeof verifyAndRestoreJournal>
     try { r = verifyAndRestoreJournal({ snapshotPath, restoreDir, witnessSeq: seq, witnessAuditHeadHash: expectedHash, witnessStateCommitmentHash: witness?.stateCommitmentHash ?? (stateHash || undefined) }) } catch (e) {
       if (!fs.existsSync(targetDb)) throw e

@@ -1,4 +1,14 @@
+import * as fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { safeStateFile, trustedStateDir } from './snapshot.ts';
+import type { SandboxedAgentAdapter } from '../../isolation/agent-tool.ts';
+import { assertAgentIsolationContract, isolationUnavailable } from './isolated-research.ts';
 import { canonicalJson, computeProposalDigest, sha256Hex } from '../../engine/canonical.ts';
+import { escalationAudit, recordModelEscalation, resolveRoleModel } from '../../engine/model-escalation.ts';
+import { RunJournal } from '../../engine/run-journal.ts';
+import type { BaseModelChoice, ModelChoice, EscalationTrigger } from '../../engine/team-policy.ts';
+import type { Role } from '../../shared/team-schema.ts';
+import { recordTrustedUsage, UsageAdapterRegistry, type ValidatedUsage } from '../../engine/usage-adapter.ts';
 import { BudgetLedger } from '../../engine/budget.ts';
 import type { ProposalRevision } from '../../engine/types.ts';
 import { validateResearchNote } from '../../paths/research-note.ts';
@@ -28,44 +38,229 @@ export function modelName(model: any): string {
   return name;
 }
 
-export function agentBudget(policy: any, runId: string, limits: any = {}) {
+// The runtime may supply an adapter-issued receipt out of band. Model output is never a usage source.
+const usageAdapters = new UsageAdapterRegistry();
+usageAdapters.registerTrusted<string>('workflow-call', model => ({ provider: 'other', model, source: 'provider_api' }));
+type Accounting = { localStages?: boolean; journal: RunJournal; researchRunId?: string; usageFor?: (key: string) => ValidatedUsage | undefined };
+
+export function agentBudget(policy: any, runId: string, limits: any = {}, accounting?: Accounting) {
   const config = policy.budget ?? policy.limits ?? policy;
   const lim = limits && typeof limits === 'object' ? limits : {};
-  const maxCalls = Math.min(config.maxCalls ?? 3, lim.maxCalls ?? Infinity);
-  const maxConcurrency = config.maxConcurrency ?? 2;
+  const maxCalls = Math.min(config.maxCalls ?? 3, policy.limits?.maxCalls ?? Infinity, lim.maxCalls ?? Infinity);
+  const maxConcurrency = Math.min(config.maxConcurrency ?? 4, lim.maxConcurrency ?? Infinity);
   const maxElapsedMs = Math.min(config.maxDurationMs ?? config.maxElapsedMs ?? 5400000, (lim.timeoutSec ?? Infinity) * 1000);
   if (![maxConcurrency, maxElapsedMs].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('invalid agent budget');
-  if (config.maxCostUsd !== undefined && (!Number.isFinite(config.maxCostUsd) || config.maxCostUsd < 0))
-    throw new Error('maxCostUsd must be a finite non-negative number');
-  const ledger = new BudgetLedger({ maxCalls, maxElapsedMs, maxCostUsd: config.maxCostUsd });
+  const maxCostUsd = config.maxCostUsd === undefined ? lim.maxCostUsd : Math.min(config.maxCostUsd, lim.maxCostUsd ?? Infinity);
+  if (maxCostUsd !== undefined && (!Number.isFinite(maxCostUsd) || maxCostUsd < 0)) throw new Error('invalid agent budget');
+  const ledger = new BudgetLedger({ maxCalls, maxElapsedMs, maxCostUsd });
   const project = policy.projectId;
+  const completed = new Set<string>();
+  let localElapsedMs = 0;
+  if (accounting) {
+    const { journal, researchRunId } = accounting;
+    if (!journal.verify().ok) throw new Error('UNTRUSTED_USAGE_JOURNAL');
+    for (const id of new Set([researchRunId ?? runId, runId])) {
+      if (journal.getRun(id)?.projectId !== project) throw new Error('USAGE_RUN_MISMATCH');
+      const events = journal.events({ runId: id, limit: Number.MAX_SAFE_INTEGER });
+      const finished = new Set(events.filter(e => e.stage.startsWith('usage-')).map(e => e.stage));
+      for (const event of events) {
+        if (event.stage.startsWith('pending-usage-') && !finished.has(event.stage.slice('pending-'.length)))
+          throw new Error('UNKNOWN_USAGE');
+        if (!event.stage.startsWith('usage-')) continue;
+        const { model, costUsd, calls } = event.metrics;
+        const local = calls === 0 && model === 'deterministic' && event.metrics.provider === 'none' && costUsd === 0;
+        if ((!local && calls !== 1) || typeof model !== 'string' || (costUsd !== 'unknown' && (typeof costUsd !== 'number' || costUsd < 0)) ||
+            !Number.isSafeInteger(event.durationMs) || event.durationMs! < 0)
+          throw new Error('UNTRUSTED_USAGE_JOURNAL');
+        if (local) {
+          localElapsedMs += event.durationMs!;
+          if (id === runId) completed.add(event.stage);
+          continue;
+        }
+        const restored = ledger.reserve(runId, project, { id: model, paid: false });
+        if (!restored.ok) throw new Error(restored.reason);
+        ledger.settle(restored.reservationId, { costUsd, elapsedMs: event.durationMs ?? 0 });
+        if (id === runId) completed.add(event.stage);
+      }
+    }
+  }
+  const exceeded = (additionalMs = 0) => localElapsedMs + ledger.totals(project).elapsedMs + additionalMs > maxElapsedMs;
+  function assertDuration() {
+    if (exceeded()) throw new Error('agent duration exceeded');
+  }
   let active = 0;
   let reservedMs = 0;
-  function reserve(model: any) {
+  function profileFor(model: any) {
     const id = modelName(model);
-    const profile = policy.modelProfiles?.[id] ?? policy.providers?.find((p: any) => p.model === id) ?? model;
-    const remaining = maxElapsedMs - ledger.totals(project).elapsedMs - reservedMs;
+    return policy.modelProfiles?.[id] ?? policy.providers?.find((p: any) => p.model === id) ?? model;
+  }
+  function remainingFor(model?: BaseModelChoice) {
+    const totals = ledger.totals(project);
+    const profile = model && profileFor(model);
+    return {
+      // Local stages are bounded by revisionLimit and the unique role/attempt keys.
+      callsRemaining: accounting?.localStages ? 1 : maxCalls - totals.calls - active,
+      costUsdRemaining: maxCostUsd === undefined ? undefined : maxCostUsd - (typeof totals.spentCostUsd === 'number' ? totals.spentCostUsd : 0),
+      estimatedCostUsd: profile?.paid === false ? 0 : profile?.costPerCallUsd,
+    };
+  }
+  function reserve(model: any, stage?: string) {
+    if (stage && completed.has(stage)) throw new Error('USAGE_ALREADY_RECORDED');
+    const id = modelName(model);
+    const profile = profileFor(model);
+    const remaining = maxElapsedMs - localElapsedMs - ledger.totals(project).elapsedMs - reservedMs;
     if (active >= maxConcurrency || remaining <= 0) throw new Error('agent budget exhausted');
     const estimatedMs = Math.max(1, Math.min(1800000, Math.floor(remaining / Math.max(1, Math.min(maxConcurrency, maxCalls) - active))));
-    const reservation = ledger.reserve(runId, project, { id, paid: profile.paid !== false,
+    const reservation = accounting?.localStages ? { ok: true as const, reservationId: undefined } : ledger.reserve(runId, project, { id, paid: profile.paid !== false,
       available: profile.available, providerHardLimitEnforced: profile.providerHardLimitEnforced,
       costPerCallUsd: profile.costPerCallUsd }, 'call', { estimatedMs });
     if (!reservation.ok) throw new Error(reservation.reason);
+    // Claim the role/attempt before dispatch. A crash with no matching settlement is ambiguous.
+    if (accounting && stage) {
+      const key = 'pending-' + stage;
+      const started = accounting.journal.appendWithReplay({ runId, stage: key, outcome: 'started', idempotencyKey: key });
+      if (started.replay) throw new Error('USAGE_ALREADY_RECORDED');
+    }
     active++;
     reservedMs += estimatedMs;
     const start = Date.now();
+    const elapsed = () => Math.max(0, Date.now() - start);
+    let settled = false;
     return {
       timeout: estimatedMs + ' milliseconds',
-      settle() {
+      withinDuration: () => !exceeded(elapsed()),
+      settle(success = true, invoked = true) {
+        if (settled) throw new Error('USAGE_ALREADY_RECORDED');
+        settled = true;
         active--;
         reservedMs -= estimatedMs;
-        const elapsedMs = Math.max(0, Date.now() - start);
-        ledger.settle(reservation.reservationId, { elapsedMs, costUsd: profile.paid === false ? 0 : 'unknown' });
-        if (ledger.totals(project).elapsedMs > maxElapsedMs) throw new Error('agent duration exceeded');
+        const elapsedMs = elapsed();
+        const overDuration = exceeded(elapsedMs);
+        if (accounting && stage && invoked) {
+          const usage = accounting.usageFor?.(stage) ?? usageAdapters.extract('workflow-call',
+            /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && id !== 'deterministic' ? id : 'other');
+          if (accounting.localStages ? usage.source !== 'deterministic' || usage.calls !== 0 : usage.calls !== 1) throw new Error('INVALID_USAGE_COUNTER');
+          if (accounting.localStages) localElapsedMs += elapsedMs;
+          recordTrustedUsage(accounting.journal, accounting.localStages ? null : ledger, { runId, stage, reservationId: reservation.reservationId,
+            durationMs: elapsedMs, usage, outcome: success && !overDuration ? 'ok' : 'failed', idempotencyKey: stage });
+          completed.add(stage);
+        } else if (reservation.reservationId) ledger.settle(reservation.reservationId, { elapsedMs, costUsd: profile.paid === false ? 0 : 'unknown' });
+        if (overDuration) throw new Error('agent duration exceeded');
       },
     };
   }
-  return { maxConcurrency, reserve };
+  return { maxConcurrency, reserve, remainingFor, assertDuration, runId };
+}
+
+export type ManualApproval = { runId: string; role: Role; model: string };
+export function approvedFor(approval: ManualApproval | undefined, runId: string, role: Role, model?: string) {
+  return !!model && !!runId && approval?.runId === runId && approval.role === role && approval.model === model;
+}
+
+// The workflow payload is untrusted. Only server policy and runtime context can grant approval.
+export function escalationContext(policy: any, runCtx: any, stateDir: string) {
+  const journal = runCtx.journal ?? policy.journal;
+  return {
+    manualApproval: (runCtx.manualApproval ?? policy.manualApproval) as ManualApproval | undefined,
+    journal: journal instanceof RunJournal ? journal : undefined,
+    stateDir, installationId: runCtx.installationId ?? policy.installationId ?? policy.flowProfile?.installationId,
+  };
+}
+
+// The runner yields T3 effects in production and can be driven synchronously in tests.
+// Only trusted server choices and locally collected execution signals enter this boundary.
+export function* dispatchRole(input: {
+  mode?: 'agent' | 'deterministic';
+  sandboxAdapter?: SandboxedAgentAdapter;
+  revisionAttempt?: number;
+  role: Role; choice: ModelChoice; budget: ReturnType<typeof agentBudget>;
+  independentOf?: readonly BaseModelChoice[]; distinctModelFamily: boolean;
+  trigger?: EscalationTrigger; manualApproval?: ManualApproval; journal?: RunJournal;
+  stateDir?: string; installationId?: string;
+  invoke: (model: string, timeout: string, attempt: string, usageKey: string) => Iterable<any>;
+  beforeSettlement?: (value: any, selected: BaseModelChoice, stage: string, trigger?: EscalationTrigger) => void;
+  auditStep?: (audit: ReturnType<typeof escalationAudit>) => Iterable<any>;
+}) {
+  assertAgentIsolationContract(input.mode, input.sandboxAdapter);
+  const { role, choice, budget } = input;
+  const context = {
+    role, choice, distinctModelFamily: input.distinctModelFamily,
+    otherRoleFamilies: input.independentOf?.map(m => m.family),
+    otherRoleModels: input.independentOf?.map(m => m.model),
+  };
+  const stage = (kind: string) => 'usage-' + role.replaceAll('_', '-') + '-' + (input.revisionAttempt ?? 0) + '-' + kind;
+  const primary = resolveRoleModel({ ...context, trigger: 'primary' });
+  if (!primary.ok) throw new Error(primary.code);
+  let trigger = input.trigger;
+  if (!trigger) {
+    const call = budget.reserve(choice, stage('primary'));
+    let raw, isolationError: unknown;
+    try {
+      raw = yield* input.invoke(choice.model, call.timeout, 'primary', stage('primary'));
+      if (raw?.code === 'ISOLATION_UNAVAILABLE') isolationUnavailable();
+      if (raw?.outcome === 'done' && call.withinDuration()) input.beforeSettlement?.(raw.value, primary.selected, stage('primary'));
+    }
+    catch (error) { if ((error as any)?.code === 'ISOLATION_UNAVAILABLE') isolationError = error; throw error; }
+    finally {
+      try { call.settle(raw?.outcome === 'done'); } catch (error) { if (!isolationError) throw error; }
+    }
+    if (raw?.outcome === 'done') return { raw, selected: primary.selected };
+    trigger = 'model_failure';
+  }
+
+  const candidate = trigger === 'model_failure' ? choice.fallback ?? choice.escalation : choice.escalation;
+  const request = { ...context, trigger, manualApproval: approvedFor(input.manualApproval, budget.runId, role, candidate?.model) };
+  let decision = resolveRoleModel({ ...request, budgetRemaining: budget.remainingFor(candidate) });
+  let call, reservationFailure;
+  if (decision.ok) {
+    try { call = budget.reserve(candidate, stage(decision.kind)); }
+    catch (error) { reservationFailure = error; decision = resolveRoleModel({ ...request, budgetRemaining: { callsRemaining: 0 } }); }
+  }
+  let invoked = false, success = false, isolationError: unknown;
+  try {
+    const params = { runId: budget.runId, role, decision };
+    const audit = escalationAudit(params);
+    const idempotencyKey = 'escalation:' + sha256Hex(canonicalJson({ role, decision, attempt: input.revisionAttempt ?? 0 }));
+    // The configured journal (explicit or opened from stateDir) must hold the run and accept the
+    // audit event before any escalated model runs. Any persistence failure fails closed.
+    let local: RunJournal | undefined;
+    try {
+      local = !input.journal && input.stateDir && input.installationId
+        ? new RunJournal(input.stateDir, input.installationId) : undefined;
+      const journal = input.journal ?? local;
+      if (journal) {
+        if (!journal.getRun(budget.runId)) throw new Error('missing run');
+        recordModelEscalation(journal, { ...params, idempotencyKey });
+      }
+    } catch (error) {
+      throw Object.assign(new Error('ESCALATION_AUDIT_UNAVAILABLE', { cause: error }), { code: 'ESCALATION_AUDIT_UNAVAILABLE' });
+    } finally {
+      try { local?.close(); } catch { /* The audit failure, if any, is the useful one. */ }
+    }
+    if (input.auditStep) yield* input.auditStep(audit);
+    if (reservationFailure) throw reservationFailure;
+    invoked = !!call;
+    const raw = call ? yield* input.invoke(decision.selected.model, call.timeout, decision.kind, stage(decision.kind))
+      : { outcome: 'blocked', reason: decision.code };
+    if (raw?.code === 'ISOLATION_UNAVAILABLE') isolationUnavailable();
+    success = raw?.outcome === 'done';
+    if (success && decision.ok && call?.withinDuration()) input.beforeSettlement?.(raw.value, decision.selected, stage(decision.kind), trigger);
+    return { raw, selected: decision.selected, audit };
+  } catch (error) {
+    if ((error as any)?.code === 'ISOLATION_UNAVAILABLE') isolationError = error;
+    throw error;
+  } finally {
+    try { call?.settle(success, invoked); } catch (error) { if (!isolationError) throw error; }
+  }
+}
+
+const SOURCE_REF_RE = /^(?:https:\/\/[^\s/]+(?:\/[^\s]*)?|[^\s:]+:\d+|issue#\d+|commit:[a-fA-F0-9]{7,64}|artifact:[a-zA-Z0-9._-]+)$/;
+/** Every claim has a source or is an explicit hypothesis; unknowns and alternatives are present. */
+export function findingsStructurallyValid(reproduction: ResearchBranch, impact: ResearchBranch): boolean {
+  const claims = [...reproduction.claims, ...impact.claims];
+  return claims.every((c: any) => typeof c.text === 'string' && !!c.text.trim() && (c.status === 'hypothesis' || (typeof c.sourceRef === 'string' && SOURCE_REF_RE.test(c.sourceRef))))
+    && [...(reproduction.unknowns ?? []), ...(impact.unknowns ?? [])].some((x: string) => !!x.trim())
+    && [...(reproduction.alternatives ?? []), ...(impact.alternatives ?? [])].some((x: string) => !!x.trim());
 }
 
 export function researchFindingsHash(input: { sourceId: string; baseSha: string; reproduction: ResearchBranch; impact: ResearchBranch }): string {
@@ -120,4 +315,52 @@ export function aggregateResearchBranches(input: { reproduction?: ResearchBranch
   const digest = computeProposalDigest(proposal);
   const freeze = (v: any): any => { if (v && typeof v === 'object' && !Object.isFrozen(v)) { Object.values(v).forEach(freeze); Object.freeze(v); } return v; };
   return { ok: true as const, route: 'local_fix_proposal' as const, proposal: freeze(proposal), candidate: freeze(candidate), digest, note: freeze(note) };
+}
+
+
+// Only the workflow host publishes these records. A single create-only link publishes the
+// complete JSON document, so a concurrent writer cannot replace an approved revision.
+export function publishRecord(relative: string, data: unknown) {
+  const file = safeStateFile(trustedStateDir(), relative);
+  const tmp = file + '.' + randomUUID();
+  const body = canonicalJson(data);
+  try {
+    fs.writeFileSync(tmp, body, { flag: 'wx', mode: 0o600 });
+    try { fs.linkSync(tmp, file); }
+    catch (error: any) {
+      if (error.code !== 'EEXIST' || fs.readFileSync(file, 'utf8') !== body) throw new Error('CONFLICT');
+    }
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+
+export function researchRecord(runId: string) {
+  if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(runId)) throw new Error('INVALID_RUN_ID');
+  return 'auto-fix/' + runId + '/research.json';
+}
+
+export function publishResearch(runId: string, proposal: ProposalRevision, digest: string,
+    reproduction: ResearchBranch, impact: ResearchBranch, review: ResearchIssue['independentReview']) {
+  const { sourceId } = proposal.source as { sourceId: string };
+  const hash = researchFindingsHash({ sourceId, baseSha: proposal.baseSha, reproduction, impact });
+  if (computeProposalDigest(proposal) !== digest || !reproduction.ok || !impact.ok ||
+      !findingsStructurallyValid(reproduction, impact) || review?.verdict !== 'approved' ||
+      review.researchFindingsHash !== hash || review.sourceId !== sourceId || review.baseSha !== proposal.baseSha)
+    throw new Error('UNVERIFIED_RESEARCH');
+  const { reviewerId, reviewerModelFamily, verdict } = review;
+  publishRecord(researchRecord(runId), { proposal, digest, reproduction, impact, researchFindingsHash: hash,
+    ...(reviewerId && reviewerModelFamily ? { researchReview: { reviewerId, reviewerModelFamily, verdict } } : {}) });
+  return hash;
+}
+
+export function workflowJournal(policy: any, runCtx: any, baseSha: string, mode: string) {
+  const context = escalationContext(policy, runCtx, trustedStateDir());
+  const journal = context.journal ?? new RunJournal(context.stateDir, context.installationId ?? 'local');
+  const close = () => { if (!context.journal) journal.close(); };
+  try {
+    const row = journal.getRun(runCtx.id) ?? journal.createRun({ runId: runCtx.id, projectId: policy.projectId,
+      projectMode: policy.projectMode ?? 'solo', execMode: mode, via: 'workflow', sourceId: null,
+      baseSha, flowVersion: '1', rulesHash: null });
+    if (row.projectId !== policy.projectId || row.baseSha !== baseSha) throw new Error('USAGE_RUN_MISMATCH');
+    return { journal, close, usageFor: runCtx.usageFor };
+  } catch (error) { close(); throw error; }
 }

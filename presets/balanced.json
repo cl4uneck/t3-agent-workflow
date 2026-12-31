@@ -1,8 +1,0 @@
-{
-  "budget": {
-    "maxCalls": 4,
-    "maxDurationMs": 600000,
-    "maxConcurrency": 2,
-    "maxCostUsd": 0
-  }
-}

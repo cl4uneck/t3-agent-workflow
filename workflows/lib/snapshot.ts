@@ -68,12 +68,17 @@ export function constrainedPaths(request: unknown, allowed: string[]): string[] 
   return request;
 }
 
+function offlineGitEnv() {
+  return { ...buildScrubbedEnv(process.env), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '',
+    GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_PROTOCOL_FROM_USER: '0', GIT_ALLOW_PROTOCOL: '' };
+}
+
 export function assertGitRoot(repoPath: string): string {
   assertSafePathNoSymlinks(repoPath);
   const repo = fs.realpathSync.native(repoPath);
   const top = execFileSync('git', ['--no-optional-locks', 'rev-parse', '--show-toplevel'], {
     cwd: repo, encoding: 'utf8', stdio: 'pipe', windowsHide: true,
-    env: { ...buildScrubbedEnv(process.env), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '' },
+    env: offlineGitEnv(),
   }).replace(/\r?\n$/, '');
   if (!path.isAbsolute(top) || path.relative(repo, fs.realpathSync.native(top)) !== '')
     throw new Error('registered repository must equal Git top-level');
@@ -82,6 +87,13 @@ export function assertGitRoot(repoPath: string): string {
 
 /** All workflow entry points resolve this binding before using Git or dispatching agents. */
 export function projectPolicy(p: any) {
+  const policy = snapshotReadPolicy(p);
+  assertGitRoot(policy.targetRepo);
+  return policy;
+}
+
+/** Recheck the current binding and path policy for static reads without launching Git. */
+export function snapshotReadPolicy(p: any) {
   trustedStateDir(p.stateDir);
   const config = trustedPolicy();
   const id = p.projectId ?? p.proposal?.project;
@@ -99,8 +111,17 @@ export function projectPolicy(p: any) {
   if (!Array.isArray(repos) || !repos.some(repo => typeof repo === 'string' && path.isAbsolute(repo) &&
       path.relative(path.resolve(repo), targetRepo) === '') || path.relative(path.resolve(p.targetRepo), targetRepo) !== '')
     throw new Error('unregistered repository');
-  assertGitRoot(targetRepo);
   const policy = { ...config, ...project, projectId: id, targetRepo };
+  if (project.managedBy === 't3-flow') {
+    if (project.baseSha !== p.baseSha) throw new Error('untrusted project SHA');
+    if (project.allowSyntheticFixtureTests === true) {
+      const root = config.flowProfile?.profileRoot;
+      if (typeof root !== 'string' || !path.isAbsolute(root) || project.pinnedSyntheticFixtureSha !== p.baseSha ||
+          !['csv-solo', 'csv-team'].some(name => path.relative(path.join(root, 'tutorial', name), targetRepo) === ''))
+        throw new Error('untrusted tutorial repository or SHA');
+    }
+    if (p.mode === 'agent' && project.allowAgentMode !== true) throw new Error('workflow mode not permitted');
+  }
   const stateRelative = path.relative(targetRepo, trustedStateDir());
   if (stateRelative.split(path.sep)[0] !== '..' && !path.isAbsolute(stateRelative)) throw new Error('state must be outside target');
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(p.baseSha) ||
@@ -141,8 +162,24 @@ export async function registerSnapshotProject(snapshotDir: string): Promise<stri
   return resolved;
 }
 
+/** Blocked paths from the trusted server policy (v1.1 entries); absent in hand-written v1 policies. */
+export function excludedSnapshotPaths(policy: any): string[] {
+  const paths = [policy?.excludedPaths, policy?.autoFix?.excludedPaths];
+  if (paths.some(value => value !== undefined &&
+      (!Array.isArray(value) || Array.from(value).some(item => typeof item !== 'string' || !item.trim()))))
+    throw new Error('INVALID_EXCLUDED_SNAPSHOT_PATHS');
+  return [...(paths[0] ?? []), ...(paths[1] ?? [])];
+}
+
+export function blockedSnapshotPaths(policy: any): string[] {
+  const b = policy?.blockedPaths;
+  if (b === undefined) return [];
+  if (!Array.isArray(b) || b.some((x: unknown) => typeof x !== 'string')) throw new Error('invalid blockedPaths in trusted policy');
+  return b;
+}
+
 /** Export only a fixed commit, never its Git metadata. The destination must not exist. */
-export function exportSanitizedSnapshot(input: { targetRepo: string; baseSha: string; destDir: string; policy: SnapshotPolicy; allowedSnapshotPaths: string[]; extraSecretMarkers?: string[] }): { snapshotDir: string; manifest: ManifestEntry[]; baseSha: string } {
+export function exportSanitizedSnapshot(input: { targetRepo: string; baseSha: string; destDir: string; policy: SnapshotPolicy; allowedSnapshotPaths: string[]; extraSecretMarkers?: string[]; blockedPaths?: string[]; excludeReferencePatches?: boolean; excludedPaths?: string[] }): { snapshotDir: string; manifest: ManifestEntry[]; baseSha: string } {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.baseSha)) throw new Error('invalid baseSha');
   const dest = path.resolve(input.destDir);
   const root = trustedStateDir();
@@ -152,7 +189,7 @@ export function exportSanitizedSnapshot(input: { targetRepo: string; baseSha: st
   const relative = path.relative(repo, dest);
   if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) throw new Error('snapshot must be outside target repository');
   // Refuse links and unsafe names before extraction, not after a tar reader could follow them.
-  const options = { cwd: repo, env: { ...buildScrubbedEnv(process.env), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '' },
+  const options = { cwd: repo, env: offlineGitEnv(),
     stdio: 'pipe' as const, windowsHide: true, maxBuffer: 64 * 1024 * 1024 };
   try {
     const names = execFileSync('git', ['--no-optional-locks', 'ls-tree', '-r', '-z', '--name-only', input.baseSha], options);
@@ -164,15 +201,27 @@ export function exportSanitizedSnapshot(input: { targetRepo: string; baseSha: st
       const match = /^(\d+) (\w+) [a-f0-9]+$/.exec(entry.slice(0, tab));
       if (tab < 0 || !match || match[1] === '120000' || match[2] !== 'blob' || !validateRelPath(entry.slice(tab + 1)).ok || entry.slice(tab + 1).split('/').some(p => p.toLowerCase() === '.git')) throw new Error('unsafe archive entry');
     }
+    // Export ONLY the allowed snapshot paths: files outside them never reach the snapshot (v1.1).
+    // Keep the resolved directory marker for matching. Only Git's literal pathspec needs it removed.
+    const pathspecs = input.policy.allow
+      .filter(pattern => paths.some(p => matchesAllowedPath(p, [pattern])))
+      .map(pattern => pattern.replace(/\/$/, ''));
+    if (!pathspecs.length) throw new Error('no files under the allowed snapshot paths');
+    // Blocked paths (v1.1 policy) are excluded even when nested inside an allowed snapshot path.
+    const references = input.excludeReferencePatches ? paths.filter(p => /\.(patch|diff)$/i.test(p)) : [];
+    const blocked = [...(input.blockedPaths ?? []), ...(input.excludedPaths ?? []), ...references].map(b => b.replace(/\/$/, '')).filter(Boolean);
+    if (blocked.some(b => !validateRelPath(b).ok)) throw new Error('invalid blocked path');
     fs.mkdirSync(dest);
     try {
-      const archive = execFileSync('git', ['--no-optional-locks', 'archive', '--format=tar', input.baseSha], { ...options, maxBuffer: 256 * 1024 * 1024 });
+      const archive = execFileSync('git', ['--no-optional-locks', 'archive', '--format=tar', input.baseSha, '--', ...pathspecs.map(a => `:(literal)${a}`), ...blocked.map(b => `:(exclude,literal)${b}`)], { ...options, maxBuffer: 256 * 1024 * 1024 });
       execFileSync('tar', ['-xf', '-', '-C', dest], { ...options, input: archive, maxBuffer: 1024 * 1024 });
       const result = validateSnapshotTree(dest, input.policy, input.extraSecretMarkers);
       // Skipped files remain physically present and therefore must never reach an agent.
       if (!result.ok || result.skipped.length) throw new Error(`snapshot rejected: ${JSON.stringify({ violations: result.violations.map(v => ({ ...v, reason: v.reason.split(':')[0] })), skipped: result.skipped })}`);
       if (result.manifest.some(file => !matchesAllowedPath(file.path, input.allowedSnapshotPaths)))
         throw new Error('snapshot file outside trusted policy');
+      if (result.manifest.some(file => blocked.some(b => file.path.toLowerCase() === b.toLowerCase() || file.path.toLowerCase().startsWith(b.toLowerCase() + '/'))))
+        throw new Error('snapshot file under a blocked path');
       return { snapshotDir: dest, manifest: result.manifest, baseSha: input.baseSha };
     } catch (error) {
       fs.rmSync(dest, { recursive: true, force: true });

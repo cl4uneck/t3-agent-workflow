@@ -1,0 +1,46 @@
+# Example only. Run this workflow from a protected branch in the workflow repository.
+# Protect ci-policy too. It supplies the verifier, ci/policy.json and ci/reports/<sha>.json.
+# Only a trusted collector may publish reports, after isolated tests and independent review.
+# Record the actual reviewerId, reviewerModel and reviewerModelFamily for every review.
+# For a human use the person's ID and "human" as both model and family. Team allowlists still apply.
+# The candidate cannot supply any of these files. See TrustedPolicy and CIReport in collab/ci-verify.ts.
+name: Verify candidate evidence
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full candidate commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      CANDIDATE_SHA: ${{ inputs.sha }}
+    steps:
+      - name: Require an immutable commit ID
+        shell: bash
+        run: '[[ "$CANDIDATE_SHA" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/ci-policy
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: your-org/your-project
+          ref: ${{ inputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify the commit without executing the candidate
+        shell: bash
+        run: |
+          node trusted/collab/ci-verify.ts \
+            --repo candidate --sha "$CANDIDATE_SHA" \
+            --trusted-policy trusted/ci/policy.json \
+            --report "trusted/ci/reports/$CANDIDATE_SHA.json"

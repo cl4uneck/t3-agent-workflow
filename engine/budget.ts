@@ -142,6 +142,11 @@ export class BudgetLedger {
     return r
   }
 
+  hasPendingReservation(reservationId: string, runId?: string): boolean {
+    const entry = this.pending.get(reservationId)
+    return entry !== undefined && (runId === undefined || entry.runId === runId)
+  }
+
   /** Расчёт: списывает резерв, фиксирует расход (или 'unknown') и затраченное время. */
   settle(reservationId: string, actual: SettleActual = {}): LedgerEntry | null {
     const pending = this.pending.get(reservationId)

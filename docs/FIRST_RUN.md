@@ -1,21 +1,118 @@
-# First run on Windows
+# Первый запуск в Windows
 
-Prefer guided setup? [Give this prompt to your coding agent](../README.md#set-up-with-your-ai-agent). If setup already reached the owner question, [resume the existing run](#6-return-to-a-run).
+Работай только с доверенными синтетическими данными. Никаких настоящих секретов, рабочих репозиториев или push в удалённый сервер. Полный цикл пока допускается только для закреплённой политикой синтетической фикстуры; изоляция ОС для произвольного кода не предоставлена. Кандидат `READY` остаётся локальным.
 
-This guide walks through a local, deterministic CSV example with **manual owner approval**. Use only synthetic data in the demo repository. Keep secrets out and leave the candidate local. This workflow does not provide OS isolation for arbitrary code. The `READY` candidate remains local. See the [CSV example](../examples/csv-first-row/README.md) for its fixture.
+## 0. Быстрый путь v1.1
 
-You need Windows, Node.js 24, Git, and T3 Code 0.1.16 with `t3.cmd` available on PATH. Clone this repository to `$HOME\t3-agent-workflow`, open PowerShell, and verify `node --version`, `git --version`, and `t3 --version`. No npm installation or build is needed.
-
-## 1. Create a new isolated profile
-
-In the server window, run the following. It creates a **new** synthetic environment outside the checkout, including a separate T3 profile and local Git repository. Choose a nonexistent local path without junctions or UNC paths. Never reuse an existing profile, state, keys, or witness for a new run.
+Перед установкой из архива сверь его контрольную сумму с опубликованной для этого выпуска. В Git-копии проверь версию в `flow.json`. Разделы 1–7 ниже описывают ручной путь v1 через T3 Workflows и остаются в силе.
 
 ```powershell
-Set-Location -LiteralPath (Join-Path $HOME 't3-agent-workflow')
+node cli/main.ts demo                       # учебный CSV во временном профиле; отдельно от рабочего профиля
+node cli/main.ts demo --mode team           # то же с правилами команды
+node cli/main.ts setup --method tutorial --mode solo --yes  # учебный проект с сохранением профиля
+node cli/main.ts doctor                     # готовность окружения: причина, исправление, команда повтора
+node cli/main.ts start --project csv-demo --tutorial
+node cli/main.ts status                     # готовность, запуски, ожидаемое действие владельца
+```
+
+| Задача | Команда |
+| --- | --- |
+| Установка или обновление Flow | `node cli/main.ts setup --update`. Существующее состояние v1 становится Solo: ключи, журнал и политика сохраняются. При активных запусках новые определения ждут в `PENDING_UPDATE.json`, повтор команды после завершения применит их |
+| Откат установки | `node cli/main.ts install --profile <profile> --t3-workflows-dir <profile>/install --rollback` |
+| Откат настройки | `node cli/main.ts configure --profile <profile> --rollback --yes` восстанавливает настройки из `profile.json.bak` и сохраняет установленную версию Flow |
+| Выбор режима | Solo по умолчанию. Team — `setup --mode team ... --accept-team-rules`, см. [TEAM.md](TEAM.md). В Solo — только явно: `configure --project <id> --mode solo --yes` |
+| Настройка с ИИ-агентом | [SETUP_WITH_AGENT.md](SETUP_WITH_AGENT.md) и `setup --answers <file> --yes` |
+| Отдельный профиль | `--profile <dir>` или переменная `T3_FLOW_PROFILE`; по умолчанию `%USERPROFILE%\.t3-orchestration` |
+| Продолжение после сбоя | `node cli/main.ts start --resume <runId>`; выполненные шаги не повторяются |
+| Решение по предложению | `node cli/main.ts start --decide <runId> --choice research_note_only` (или `proceed_local_approval`, `defer`, `reject`). Решение не даёт права записи: подпись остаётся за `approve` |
+| Сервер T3 для профиля | `node cli/main.ts status --server-env` печатает переменные `T3_WORKFLOW_STATE_DIR`, `T3_WORKFLOW_POLICY_FILE`, `T3CODE_WORKFLOWS` для PowerShell и sh |
+
+Коды выхода: `0` — успех, `1` — проваленная проверка или ошибка, `2` — неверные аргументы, `3` — отмена владельцем. Каждая ошибка содержит код, причину, исправление и команду повтора. `demo` и `start` никогда не подписывают запись за владельца.
+
+Для сохранённого учебного профиля Team выбери отдельный каталог и явно прими правила синтетического проекта. Перед обновлением из архива добавь к команде `setup` параметр `--expect-manifest` с хешем из примечаний к выпуску.
+
+```powershell
+$profileDir = Join-Path $HOME "flow-team-demo"
+node cli/main.ts setup --method tutorial --mode team --accept-team-rules --yes --profile $profileDir
+node cli/main.ts doctor --profile $profileDir
+node cli/main.ts setup --update --profile $profileDir
+node cli/main.ts start --project csv-demo --tutorial --profile $profileDir
+node cli/main.ts status --profile $profileDir
+```
+
+При установке и обновлении мастер автоматически запускает изолированную проверку `demo` во временном профиле. Сверь `MATCH`, ID запуска и результат проверки журнала. Флаг `--skip-demo` пропускает только этот шаг. Повтори его вручную через `node cli/main.ts demo --mode team` или `node cli/main.ts demo` для Solo.
+
+Если T3 недоступен, запусти сервер для выбранного профиля по инструкции `status --server-env`. Только если ты проверил, что открытых запусков T3 нет, добавь `--no-active-t3-runs`. Этот флаг не отменяет известные активные запуски. Когда правила Team требуют обновления, отложить которое нельзя, мастер откатывает изменения. При `DEFERRED_T3_OFFLINE` восстанови связь с сервером, при `DEFERRED_ACTIVE_RUNS` заверши активную работу. Повтори исходную команду `setup` или `setup --update` с тем же `--profile`.
+
+Чтобы сохранить изменение до окончания запусков, добавь к `configure` флаги `--defer --yes`. При блокировке мастер запишет запрос в `PENDING_CONFIGURE.json`. Просмотри его и примени после завершения работы в том же профиле.
+
+```powershell
+node cli/main.ts configure --defer --yes --project csv-demo --max-calls 3 --profile $profileDir
+node cli/main.ts configure --apply-pending --profile $profileDir
+node cli/main.ts configure --apply-pending --yes --profile $profileDir
+```
+
+### Локальная правка CSV с подписью владельца
+
+Для закреплённого учебного проекта выбери один режим. `--auto-fix` строит diff по очищенной копии CSV без файлов патчей. `--patch <file>` проверяет твой готовый diff в UTF-8. Обе команды ниже включают решение `proceed_local_approval`.
+
+```powershell
+node cli/main.ts start --tutorial --auto-fix
+# Или для уже исследованного запуска
+node cli/main.ts fix --run-id <runId> --patch <file>
+```
+
+### Проверка OS isolation для agent mode
+
+Проверь готовность системной изоляции и доступные границы:
+
+```powershell
+node cli/main.ts isolation status
+node cli/main.ts isolation probe
+```
+
+Эти команды проверяют готовность OS sandbox. Режим `agent` при этом остаётся fail-closed с `ISOLATION_UNAVAILABLE`, пока проверка `probeIsolation()` не докажет изоляцию и локально не будет настроен адаптер с закреплённой SHA-256 точкой входа worker. Адаптер живых инструментов (`isolation/agent-tool.ts`, подключённый через `workflows/lib/agent-runtime.ts`) передаёт агенту только очищенные снимки для чтения, без эталонных патчей и секретов, и ограниченную временную рабочую область. Она отделена от ключей владельца, `stateDir`, хранилища T3 и основного репозитория; сеть отключена (`network: false`).
+
+Для каждой ревизии `auto-fix` обязательны ручное одобрение владельца Ed25519 через `cli/approve.ts`, запуск изолированных тестов и независимая проверка ревьюером из отдельного семейства моделей. Внешние поставщики моделей требуют явной локальной настройки оператором.
+
+Сверь полный diff, обоснование, `baseSha`, `patchHash`, `digest`, тесты, лимиты и номер попытки. Только если согласен, выполни напечатанную команду `node cli/main.ts approve ...`. Она ещё раз проверит патч и запишет локальную подпись Ed25519. Подставь выданные `approvalId` и `nonce` в команду `fix --apply` из того же вывода подготовки. В Team поддерживай аренду до конца проверки.
+
+После тестов и независимой проверки кандидат останется в отдельном каталоге в состоянии `READY`. При воспроизводимом сбое тестов или замечаниях проверяющего автоматический режим допускает одну доработку. Её нужно проверить и подписать заново с `--supersede-same-revision`. Чтобы отключить доработку, задай `"autoFix": {"maxReworkRounds": 0}` в проекте локального профиля. Для `research_note_only`, `defer` или `reject` запускай исследование без параметров правки.
+
+## 1. Программы и необязательная быстрая проверка
+
+В PowerShell перейди в этот checkout и проверь доступные программы:
+
+```powershell
+Set-Location -LiteralPath '<path-to-repo>'
+Get-Command node, git, t3 | Select-Object Name, Source
+node --version
+git --version
+t3 --version
+```
+
+Нужны Node.js 24+, Git и T3 Code с CLI. Проверенная связка — Node.js 24.21.0, Git 2.55.0.windows.5 и T3 Code 0.1.16. npm-пакеты и сборка не нужны. Если команда отсутствует, установи соответствующее приложение для Windows, добавь его каталог в PATH и открой новое окно PowerShell. Для T3 открой настольное приложение и проверь доступность `t3.cmd`. На машине пилота его каталог — `<path-to-t3-bin>`. Для автоматической проверки можно указать `$env:T3CODE_LAUNCHER_PATH = '<path-to-t3-bin>\t3.cmd'`. Для ручного сценария нужен `t3.cmd` в PATH.
+
+```powershell
+Remove-Item Env:SKIP_LIVE_T3 -ErrorAction SilentlyContinue
+node --test --test-concurrency=1 --test-name-pattern='live isolated T3 0.1.16 E2E: triage -> forged refs blocked -> owner Ed25519 approval -> READY' tests/m3-workflows.test.ts
+$LASTEXITCODE
+```
+
+Ожидай один успешный тест с `READY` в названии и код `0`. Остальные тесты не выбраны фильтром. Тест может работать до 15 минут. Он поднимает изолированный T3 на loopback, создаёт временный Git-репозиторий и локальный bare origin, проверяет triage, отклонение поддельных разрешений и настоящий подписанный допуск до `READY`. Данные исследования, patch и независимый аудит здесь детерминированы фикстурой, а не получены от моделей. Тест очищает свои временные каталоги и сервер; при аварийном прерывании проверь оставшиеся процессы и каталоги `%TEMP%\m3-e2e-*` перед ручной уборкой. Не удаляй чужие каталоги.
+
+Отдельная команда `node --test tests/examples.test.ts` проверяет только CSV до и после патча во временном репозитории; она не проверяет live T3, подпись владельца и `READY`. Подробности фикстуры: [CSV-пример](../examples/csv-first-row/README.md).
+
+## 2. Окно сервера и постоянная синтетическая среда
+
+Следующие команды создают новую отдельную среду вне checkout. Выбери ещё не существующий локальный путь без junction и UNC. Не используй существующее состояние: ключи, журнал и witness принадлежат конкретной среде. Для новой PowerShell-сессии повторно задай переменные путей и те же переменные окружения до запуска сервера.
+
+```powershell
+Set-Location -LiteralPath '<path-to-repo>'
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $Root = Join-Path $env:USERPROFILE 't3-synthetic-first-run'
-if (Test-Path -LiteralPath $Root) { throw 'The pilot directory already exists. Choose a new location.' }
+if (Test-Path -LiteralPath $Root) { throw 'Каталог уже существует; выбери новый Root' }
 New-Item -ItemType Directory -Path $Root | Out-Null
 $State = Join-Path $Root 'state'
 $T3Base = Join-Path $Root 't3-home'
@@ -24,19 +121,19 @@ $InstallRoot = Join-Path $Root 'install'
 New-Item -ItemType Directory -Path $State, $T3Base, $Target | Out-Null
 $Owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 icacls $State /inheritance:r /grant:r "${Owner}:(OI)(CI)F"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to restrict access to the state directory.' }
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось ограничить доступ к состоянию' }
 Copy-Item -Path '.\examples\csv-first-row\repo\*' -Destination $Target -Recurse
 git -C $Target init -b main
-if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the CSV repository.' }
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка git init' }
 git -C $Target -c core.autocrlf=false add -A
-if ($LASTEXITCODE -ne 0) { throw 'Could not stage the CSV files.' }
-git -C $Target -c user.name='Synthetic Owner' -c user.email='owner@example.invalid' -c commit.gpgSign=false -c core.autocrlf=false commit -m 'synthetic base'
-if ($LASTEXITCODE -ne 0) { throw 'Could not commit the CSV baseline.' }
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка git add' }
+git -C $Target -c user.name='Synthetic Owner' -c user.email='owner@example.invalid' -c core.autocrlf=false commit -m 'synthetic base'
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка git commit' }
 $BaseSha = (git -C $Target rev-parse HEAD).Trim()
 $Target = (Get-Item -LiteralPath $Target).FullName
 ```
 
-Confirm every Git command succeeded. The target is a local repository without a remote. The policy below pins its absolute path and base commit. Do not change the policy during a run.
+Убедись, что каждая команда Git завершилась успешно. Это отдельный локальный репозиторий без remote. Далее policy повторяет параметры фикстуры M3, но закрепляет именно его абсолютный путь и полученный commit. Менять policy во время активного запуска нельзя.
 
 ```powershell
 $Tests = @(
@@ -62,38 +159,36 @@ $PolicyFile = Join-Path $State 'config\policy.json'
 [System.IO.File]::WriteAllText($PolicyFile, ($Policy | ConvertTo-Json -Depth 20), [System.Text.UTF8Encoding]::new($false))
 $env:T3_WORKFLOW_STATE_DIR = $State
 $env:T3_WORKFLOW_POLICY_FILE = $PolicyFile
-node tools/check-policy.mjs csv-demo $Target $BaseSha deterministic
-if ($LASTEXITCODE -ne 0) { throw 'Check the synthetic target, SHA and policy.' }
-$Settings = Join-Path $T3Base 'userdata\settings.json'
-$Install = node cli/main.ts install --t3-workflows-dir $InstallRoot --settings-path $Settings --json | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or !$Install.ok -or !$Install.configValid -or !$Install.settingsUnchanged) { throw 'Check the installer output and configuration.' }
+$Install = node cli/main.ts install --t3-workflows-dir $InstallRoot --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$Install.ok -or !$Install.configValid -or !$Install.settingsUnchanged) { throw 'Установка не завершена' }
 $Install | Select-Object workflowsDir, sourceSha, settingsUnchanged
 $env:T3CODE_WORKFLOWS = $Install.workflowsDir
 $env:T3CODE_HOME = $T3Base
+$Settings = Join-Path $T3Base 'userdata\settings.json'
 ```
 
-Expect `settingsUnchanged: True`, a source SHA, and an `install\workflows` directory. The installer does not enable Workflows. Enable it explicitly in this **new synthetic profile only**. Never overwrite an existing profile's settings.
+Ожидай `settingsUnchanged: True`, SHA текущей версии и каталог `install\workflows`. Установщик не включает Labs. Следующий отдельный блок вручную включает Workflows **только в новом учебном профиле** по сценарию M3. Не заменяй файл настроек действующего профиля.
 
 ```powershell
-if (Test-Path -LiteralPath $Settings) { throw 'Settings already exist. Check the profile before continuing.' }
+if (Test-Path -LiteralPath $Settings) { throw 'Настройки существуют, проверь профиль' }
 New-Item -ItemType Directory -Path (Join-Path $T3Base 'userdata') -ErrorAction Stop | Out-Null
 [System.IO.File]::WriteAllText($Settings, '{"workflowsEnabled":true}', [System.Text.UTF8Encoding]::new($false))
 ```
 
-Check the state directory permissions and, after approval, inheritance on `keys`. Start the isolated server on a free port:
+Проверь права доступа к состоянию и наследование для `keys` после первого одобрения. Запусти отдельный сервер на свободном порту.
 
 ```powershell
 t3 serve --base-dir $T3Base --port 43127 --host 127.0.0.1 --no-browser
 ```
 
-Leave this window open. The server must receive these environment variables before starting. If workflows do not load, inspect server output and the isolated profile's Workflows setting.
+Оставь окно сервера открытым. Сервер должен получить переменные **до** запуска; установка только в клиентском окне его окружение не изменит. Если определения не загрузились, проверь вывод сервера и настройку Workflows.
 
-## 2. Open an owner window
+## 3. Окно владельца и очередь
 
-Open a second PowerShell window and run the remaining blocks in order. On an error, stop and inspect the result. Do not repeat a write command merely to check it.
+Открой **второе** окно PowerShell. В нём выполни все оставшиеся команды по порядку. При ошибке остановись и прочитай сообщение. Не повторяй команду записи для проверки результата.
 
 ```powershell
-Set-Location -LiteralPath (Join-Path $HOME 't3-agent-workflow')
+Set-Location -LiteralPath '<path-to-repo>'
 $Root = Join-Path $env:USERPROFILE 't3-synthetic-first-run'
 $State = Join-Path $Root 'state'
 $Target = Join-Path $Root 'target'
@@ -108,22 +203,20 @@ $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($f
 t3 workflow list --base-dir $T3Base --json
 ```
 
-**An empty list (`[]`) is expected on first use.** This command lists runs. Exit code 0 with JSON confirms that the server responded. Check that the installer created `triage.ts` and `fix.ts` under `$env:T3CODE_WORKFLOWS` and inspect the server window for loader errors. Reaching the owner question in section 3 verifies triage. The fix workflow is exercised separately in section 4.
+Ищи `t3_multi_agent_triage` и `t3_multi_agent_fix`. Если названий нет, проверь окно сервера, флаг Workflows изолированного профиля и каталог с загрузчиками. Передача JSON ниже идёт через [клиент проекта](../engine/t3-cli.ts), который вызывает T3 напрямую и сохраняет кавычки и переносы строк. Вставляй каждый блок целиком, включая строки `@'` и `'@`.
 
-The Node snippets use the project client to preserve JSON quoting. Paste each block in full, including the here-string delimiters.
-
-Optionally import one synthetic issue into a training queue. This is separate from the manual issue used below:
+Отдельно можно импортировать одну синтетическую GitHub-карточку в учебную очередь. Этот шаг не обязателен для ручной карточки из раздела 4.
 
 ```powershell
 node cli/main.ts ingest --input examples/csv-first-row/issues/issue-1.json --project csv-inbox --state-dir $State --json
 node cli/main.ts status --state-dir $State --json
 ```
 
-The import should return `ok: true`, `totals.inQueue: 1`, and `queuePath`. Repeating it keeps one issue. In a fresh state, status should show `auditChainOk: true`, `writesFrozen: false`, and zero receipts. Importing does not start a workflow.
+У первого ответа проверь `ok: true`, `totals.inQueue: 1` и `queuePath`. Повтор того же ввода сохраняет одну карточку. Второй ответ описывает журнал исполнителя. В новой среде ожидаются `auditChainOk: true`, `writesFrozen: false` и ноль квитанций. Импорт не запускает workflow.
 
-## 3. Review the proposal
+## 4. Исследование и решение владельца
 
-The issue, scores, and scope below are explicit. The proposal expires one day after launch. These run keys are for one task in a new profile.
+Пример повторяет сценарий M3. Карточка, оценки и границы заданы явно. Срок предложения отсчитывается от запуска. Для повторного просмотра используй сохранённый ID. Ключи запуска в этом примере предназначены для одной задачи в новом профиле.
 
 ```powershell
 $TriStart = @'
@@ -162,38 +255,34 @@ const r = await runT3Async(['workflow','start','t3_multi_agent_triage','--input'
 process.stdout.write(r.stdout);
 '@ | node --input-type=module - | ConvertFrom-Json
 $TriRun = $TriStart.run.runId
-if ($LASTEXITCODE -ne 0 -or !$TriRun) { throw 'Triage did not return a run ID.' }
+if ($LASTEXITCODE -ne 0 -or !$TriRun) { throw 'Нет ID запуска triage' }
 $TriRun
 Set-Content -LiteralPath (Join-Path $State 'triage-run.txt') -Value $TriRun -Encoding UTF8
 t3 workflow questions --base-dir $T3Base --json
 ```
 
-Wait for an `owner-proposal` question for `$TriRun`. Repeat only the final questions command to refresh. Inspect `request.data`, including the proposal, SHA, digest, and open questions. Only the owner should run the next block. Enter `proceed_local_approval` only if you accept the goal, `src/csv.ts` scope, tests, limits, and expiry. Enter `research_note_only` to keep the note, `defer` to postpone or `reject` to decline. A research-only run has no proposal and cannot proceed to a fix.
+Дождись вопроса `owner-proposal` для своего `$TriRun`. Для обновления повторяй только последнюю команду. Изучи `request.data` с предложением, SHA, digest и спорными вопросами. Продолжай только если согласен с целью, единственным файлом `src/csv.ts`, тестами, лимитами и сроком. Также доступны `research_note_only`, `defer` и `reject`. После любого из этих трёх ответов остановись.
 
 ```powershell
 $env:CSV_TRI_RUN = $TriRun
-$env:CSV_OWNER_CHOICE = Read-Host 'Enter your decision for the reviewed run'
 @'
 import { runT3Async } from './engine/t3-cli.ts';
 const id = process.env.CSV_TRI_RUN;
 const q = JSON.parse((await runT3Async(['workflow','questions','--json'])).stdout)
   .find(x => x.runId === id && x.name === 'owner-proposal');
-if (!q?.request?.data) throw Error('No pending owner question');
-const choice = process.env.CSV_OWNER_CHOICE;
-const allowed = ['research_note_only', 'defer', 'reject'];
-if (q.request.data.proposal) allowed.push('proceed_local_approval');
-if (!allowed.includes(choice)) throw Error('Invalid decision for this question');
+if (!q?.request?.data?.proposal) throw Error('No pending proposal');
+const choice = 'proceed_local_approval';
 await runT3Async(['workflow','signal',JSON.stringify({choice}),'--run',id,'--wait','owner-proposal']);
 '@ | node --input-type=module -
-if ($LASTEXITCODE -ne 0) { throw 'Check the pending owner question and run status.' }
+if ($LASTEXITCODE -ne 0) { throw 'Проверь вопрос и состояние запуска' }
 t3 workflow show $TriRun --base-dir $T3Base --json
 ```
 
-Repeat only `show` until `completed`. Check `run.result.decision`, `writes: 0` and `noteMarkdown`. Stop here for `research_note_only`, `defer` or `reject`. Continue only for `route: local_fix_proposal`, `decision: proceed_local_approval` and a digest matching the reviewed question. This choice does not authorize a write.
+Повторяй только `show` до статуса `completed`. В `run.result` проверь `route: local_fix_proposal`, `decision: proceed_local_approval`, `writes: 0`, совпадение digest с вопросом и записку `noteMarkdown`. Этот выбор ещё не разрешает запись.
 
-## 4. Prepare and manually approve the candidate
+## 5. Локальный кандидат и подпись
 
-Read the prepared patch first. This block verifies the completed triage and digest, saves the proposal without overwriting it, and starts a separate fix run.
+Сначала прочитай готовый патч. Следующий блок извлекает предложение без повторного форматирования дат PowerShell, сверяет digest, сохраняет предложение и запускает отдельный fix. Патч подготовлен заранее и передаётся явно.
 
 ```powershell
 Get-Content -Raw -Encoding UTF8 -LiteralPath 'examples/csv-first-row/expected-fix.patch'
@@ -222,7 +311,7 @@ const r = await runT3Async(['workflow','start','t3_multi_agent_fix','--input',
 process.stdout.write(r.stdout);
 '@ | node --input-type=module - | ConvertFrom-Json
 $FixRun = $FixStart.run.runId
-if ($LASTEXITCODE -ne 0 -or !$FixRun) { throw 'Verify the saved proposal and fix run status.' }
+if ($LASTEXITCODE -ne 0 -or !$FixRun) { throw 'Проверь запуск fix и сохранённое предложение' }
 $Proposal = Join-Path $State 'proposal.json'
 Get-Content -Raw -Encoding UTF8 -LiteralPath $Proposal
 $FixRun
@@ -230,15 +319,15 @@ Set-Content -LiteralPath (Join-Path $State 'fix-run.txt') -Value $FixRun -Encodi
 t3 workflow show $FixRun --base-dir $T3Base --json
 ```
 
-Repeat only `show` until the run waits for `local-approval-ref` after `prepare`. The fix run now expects a signal. Stop if the ID, SHA, digest, paths, tests, expiry, or patch differ from what you reviewed. **The next command signs the owner's authorization.** Use the ID of this fix run.
+Повторяй только `show` до ожидания `local-approval-ref` после шага `prepare`. Это ожидание сигнала, а не вопрос triage. Если ID, SHA, digest, пути, тесты, срок или патч не совпадают с ожидаемыми, остановись. **Выполнение следующей команды подписывает разрешение владельца.** Используй ID fix, не triage.
 
 ```powershell
 $Approval = node cli/main.ts approve --proposal $Proposal --run-id $FixRun --action apply_local_patch --state-dir $State --json | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or !$Approval.ok -or !$Approval.approvalId -or !$Approval.nonce -or $Approval.runId -ne $FixRun) { throw 'Check the approval response before continuing.' }
+if ($LASTEXITCODE -ne 0 -or !$Approval.ok -or !$Approval.approvalId -or !$Approval.nonce -or $Approval.runId -ne $FixRun) { throw 'Нет действительного допуска' }
 $Approval | Select-Object runId, digest, action, expiresAt
 ```
 
-Compare the digest with the triage result. To withdraw approval before proceeding, run `node cli/main.ts revoke --approval-id $Approval.approvalId --reason 'owner revoked' --state-dir $State` and stop. Revocation does not undo an action already performed. To continue, send only the approval reference. The private key stays in the owner state directory.
+Проверь digest по результату triage. Если передумал, выполни `node cli/main.ts revoke --approval-id $Approval.approvalId --reason 'отозвано владельцем' --state-dir $State` и остановись. Отзыв не отменяет уже совершённое действие. Для продолжения передай только ссылку на одобрение. Закрытый ключ остаётся в каталоге владельца.
 
 ```powershell
 @'
@@ -248,19 +337,19 @@ if (!id || !approvalId || !nonce) throw Error('Missing approval reference');
 await runT3Async(['workflow','signal',JSON.stringify({approvalId,nonce}),
   '--run',id,'--wait','local-approval-ref']);
 '@ | node --input-type=module - $FixRun $Approval.approvalId $Approval.nonce
-if ($LASTEXITCODE -ne 0) { throw 'Check the run status before sending another signal.' }
+if ($LASTEXITCODE -ne 0) { throw 'Сверь состояние fix до любых дальнейших действий' }
 t3 workflow show $FixRun --base-dir $T3Base --json
 ```
 
-## 5. Check the result
+## 6. Проверка результата и остановка
 
-Repeat only `show` until the run finishes. `completed` alone does not establish readiness. Check `ok: true`, `phase: READY`, `candidateWrites: 1`, `targetWrites: 0`, the digest and base SHA. In `testReport`, check all four required tests, `complete: true`, and zero failures or skips. Expect `review.verdict: clean`, no findings, and `review.reviewerId: independent-static-auditor`. The example uses a supplied patch and a deterministic review of the diff.
+Повторяй только команду просмотра до завершения. Статус `completed` сам по себе не доказывает готовность. Проверь `ok: true`, `phase: READY`, `candidateWrites: 1`, `targetWrites: 0`, digest и SHA базы. В `testReport` должны быть все четыре обязательных теста, `complete: true`, ноль ошибок и пропусков. Ожидай `review.verdict: clean`, пустой список замечаний и `review.reviewerId: independent-static-auditor`.
 
 ```powershell
 $Done = t3 workflow show $FixRun --base-dir $T3Base --json | ConvertFrom-Json
 $Result = $Done.run.result
 $Result | ConvertTo-Json -Depth 30
-if (!$Result.ok -or $Result.phase -ne 'READY' -or $Result.digest -ne $Approval.digest -or $Result.receipt.baseSha -ne $BaseSha) { throw 'Verify the final state, digest and receipt.' }
+if (!$Result.ok -or $Result.phase -ne 'READY' -or $Result.digest -ne $Approval.digest -or $Result.receipt.baseSha -ne $BaseSha) { throw 'Проверь результат и квитанцию' }
 $Receipt = $Result.receipt
 git -C $Receipt.workspacePath diff $Receipt.baseSha $Receipt.candidateSha
 git -C $Target status --short
@@ -268,13 +357,13 @@ git -C $Target rev-parse HEAD
 node cli/main.ts status --state-dir $State --json
 ```
 
-The diff should contain only the `src/csv.ts` fix. Check `candidateSha`, `patchHash`, and `diffHash` in the receipt. The target's status should be empty and its HEAD should equal `$BaseSha`. A fresh audit has one receipt. The candidate stays local at `workspacePath`.
+В diff ожидается только исправление `src/csv.ts`. Проверь `candidateSha`, `patchHash` и `diffHash` в квитанции. В исходном проекте вывод `status --short` пуст, HEAD равен `$BaseSha`. В свежем журнале одна квитанция. Кандидат остаётся локальным в `workspacePath`.
 
-For `UNKNOWN`, `CONFLICT`, `WRITES_FROZEN`, or a mismatch, stop further writes and preserve the state. Inspect the evidence before retrying. After active runs finish, stop the server with Ctrl+C. Preserve the state directory and protect the keys. Keep a separate copy of the matching witness with any backup.
+При `UNKNOWN`, `CONFLICT` или `WRITES_FROZEN` останови дальнейшие записи и сохрани состояние. [Порядок восстановления](../README.md) требует сверки доказательств до повтора. После завершения активных запусков останови сервер через Ctrl+C в первом окне. Сохрани `$Root`, журнал, ключи и witness. Для просмотра старого запуска после перезапуска используй тот же профиль, политику и ID. Не создавай среду повторно поверх существующей.
 
-## 6. Return to a run
+## 7. Как вернуться к результату позже
 
-If the server has stopped, restore the same profile and policy in the first window. Use your actual root and port. Skip this block if the same server is still running.
+Если сервер остановлен, в первом окне восстанови окружение без переустановки.
 
 ```powershell
 $Root = Join-Path $env:USERPROFILE 't3-synthetic-first-run'
@@ -285,13 +374,11 @@ $env:T3_WORKFLOW_POLICY_FILE = Join-Path $env:T3_WORKFLOW_STATE_DIR 'config\poli
 t3 serve --base-dir $env:T3CODE_HOME --port 43127 --host 127.0.0.1 --no-browser
 ```
 
-In the second window, repeat the environment setup block in section 2 with the same root, then read the saved run IDs and results. If triage is waiting for you, inspect the matching question and return to the owner decision in section 3. Skip the triage start block.
+Во втором окне повтори первый блок раздела 3 и прочитай результаты по сохранённым ID.
 
 ```powershell
 $TriRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'triage-run.txt')
+$FixRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'fix-run.txt')
 t3 workflow show $TriRun --base-dir $T3Base --json
-if (Test-Path -LiteralPath (Join-Path $State 'fix-run.txt')) {
-  $FixRun = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $State 'fix-run.txt')
-  t3 workflow show $FixRun --base-dir $T3Base --json
-}
+t3 workflow show $FixRun --base-dir $T3Base --json
 ```

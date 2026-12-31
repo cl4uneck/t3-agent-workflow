@@ -787,6 +787,10 @@ function sanitizeText(text: string, markers: string[], report: Report, layer = 0
       !hex || /[\s\u0085]/.test(String.fromCharCode(parseInt(hex, 16))) ? '' : escape);
     return !rest.includes('\\');
   }
+  // A speculative gap with a trailing assignment may need no leaf edits.
+  // Reuse that decision for identical gaps in this parent only. The later
+  // source-mapped assignment pass still visits every occurrence.
+  let unchangedGap: string | undefined;
   const pendingTails: Array<Span & { findings: Span[] }> = [];
   // Within one parent, identical raw JSON strings have identical escape
   // widths unless an outer layer supplied its own provenance. Cache only
@@ -923,6 +927,7 @@ function sanitizeText(text: string, markers: string[], report: Report, layer = 0
       standalone = standaloneRecord(i, end, raw);
       prevStringEnd = end;
       if (!standalone) {
+        if (raw === unchangedGap) continue;
         // Verbatim strings are already visible to the raw scanner. A gap
         // ending in PASSWORD= borrows the next value's opening delimiter.
         if (!raw.includes('\\') && !raw.includes('-----BEGIN ')) continue;
@@ -939,7 +944,10 @@ function sanitizeText(text: string, markers: string[], report: Report, layer = 0
           if (layer < maxLayers && /\\["\\u]|[{\[]|\\[nrt][A-Za-z0-9_]/.test(prefix)) {
             const decoded = decodeFragment(prefix);
             // Bare delimiters cannot contain a secret on their own.
-            if (!markers.length && !/[^"'\\\s]/.test(decodeUnicodeWithMap(decoded).decoded)) continue;
+            if (!markers.length && !/[^"'\\\s]/.test(decodeUnicodeWithMap(decoded).decoded)) {
+              unchangedGap = raw;
+              continue;
+            }
             const safe = sanitizeText(decoded, markers, f => report({ ...f, index: i + 1, length: prefix.length }), layer + 1);
             if (safe !== decoded) {
               edit(i + 1, i + 1 + prefix.length, JSON.stringify(safe).slice(1, -1));

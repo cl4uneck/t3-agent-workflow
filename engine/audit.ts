@@ -34,17 +34,24 @@ function sanitizeValue(v: unknown, opts: AuditOptions, depth = 0): unknown {
   if (v === undefined) return null;
   if (Array.isArray(v)) return v.map((x) => sanitizeValue(x, opts, depth + 1));
   if (typeof v === 'object') {
-    const out: Record<string, unknown> = {};
+    // Map keeps colliding keys from silently overwriting each other (BL-01);
+    // suffix pattern matches redactStructured in sanitize.ts.
+    const entries = new Map<string, unknown>();
+    const suffix = new Map<string, number>();
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      const safeKey = str(k);
+      const base = str(k);
+      let safeKey = base;
+      let n = suffix.get(base) ?? 1;
+      while (entries.has(safeKey)) safeKey = base + '#' + ++n;
+      suffix.set(base, n);
       if (isSensitiveKey(k)) {
         if (opts.strict) throw new Error('audit: sensitive key in payload (fail-closed)');
-        out[safeKey] = '[REDACTED:sensitive_key]';
+        entries.set(safeKey, '[REDACTED:sensitive_key]');
         continue;
       }
-      out[safeKey] = sanitizeValue(x, opts, depth + 1);
+      entries.set(safeKey, sanitizeValue(x, opts, depth + 1));
     }
-    return out;
+    return Object.fromEntries(entries);
   }
   return str(String(v));
 }

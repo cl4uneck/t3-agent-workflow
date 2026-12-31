@@ -1,3 +1,5 @@
+import type { PatchBinding } from './patch-binding.ts'
+
 export const SCHEMA_VERSION = 1 as const
 export type Role = 'research_reproduction' | 'research_impact' | 'author' | 'reviewer'
 export type TriageConfig = {
@@ -12,6 +14,10 @@ export type ValidatedConfig = TriageConfig & { readonly validated: true }
 export type ConfigValidationError = { path: string; message: string }
 export type SourceSnapshot = { schemaVersion: 1; kind: 'source'; host: string; repoId: string; issueId: string; revision: string; title: string; body: string }
 export type ProposalRevision = { schemaVersion: 1; project: string; source: unknown; revision: string; baseSha: string; goal: string; revisionId: string; allowedActions: string[]; allowedPaths: string[]; requiredTests: string[]; policy: unknown; limits: unknown; expiresAt: string }
+export type BoundProposalRevision = ProposalRevision & {
+  readonly digest: string
+  readonly policy: Record<string, unknown> & { patchBinding: PatchBinding }
+}
 export type WorkflowRunKey = { schemaVersion: 1; project: string; sourceId: string; revisionId: string; workflow: string }
 export type StepResult = { schemaVersion: 1; kind: 'step_result'; status: 'success' | 'failed' | 'unknown'; output: unknown }
 export type StateMachineEvent = { type: 'grant' | 'reserve' | 'start' | 'write' | 'crash' | 'cancel' | 'reject' | 'expire' | 'base_changed' | 'change' | 'proof' | 'ack' | 'candidate' | 'tests' | 'review'; digest: string; trusted: boolean; [key: string]: unknown }

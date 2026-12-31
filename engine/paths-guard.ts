@@ -171,6 +171,21 @@ export function validateTreePaths(paths: readonly string[]): { ok: boolean; erro
   return { ok: errors.length === 0, errors };
 }
 
+/** Include directory spellings so src/a and SRC/b cannot alias on Windows. */
+export function pathComponents(paths: readonly string[]): string[] {
+  const names = new Set<string>();
+  for (const file of paths) {
+    let current = file;
+    while (current && !names.has(current)) {
+      names.add(current);
+      const slash = current.lastIndexOf('/');
+      if (slash < 0) break;
+      current = current.slice(0, slash);
+    }
+  }
+  return [...names];
+}
+
 function stripPatchPath(raw: string): string | null | { error: string } {
   let s = raw.replace(/\t.*$/, '');
   if (s.startsWith('"')) return { error: 'quoted_path_not_supported' };

@@ -12,14 +12,25 @@ import { execFileSync } from 'node:child_process'
 import { sign, verify, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import { createApprovalKeyPair, keyIdOf } from '../engine/approval.ts'
 import { redactSecrets, redactStructured } from '../engine/sanitize.ts'
+import { JournalDivergedError } from '../engine/run-journal.ts'
 import { TrustedExecutor, readOwnerPublicKeySafe, readOwnerPrivateKeySafe, assertSafePathNoSymlinks } from '../engine/executor.ts'
+import { fix } from './fix.ts'
 import { approve } from './approve.ts'
 import { revoke } from './revoke.ts'
 import { status } from './status.ts'
 import { ingest } from './ingest.ts'
+import { coordinate } from './coordinate.ts'
 import { reconcile } from './reconcile.ts'
 import { calibrate } from './calibrate.ts'
 import { install } from './install.ts'
+import { setup } from './setup.ts'
+import { doctor } from './doctor.ts'
+import { start, demo } from './start.ts'
+import { projects, configure, models } from './manage.ts'
+import { autoDelivery, telemetry } from './telemetry.ts'
+import { claims } from './claims.ts'
+import { isolation } from './isolation.ts'
+import { dashboard } from './dashboard.ts'
 
 export type FlagBag = {
   positionals: string[]
@@ -52,26 +63,12 @@ export type CliContext = {
   stateDir(): string
 }
 
-export class CliUsageError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'CliUsageError'
-  }
-}
-
-export class CliCommandError extends Error {
-  readonly code: string
-  readonly extra: Record<string, unknown>
-  constructor(code: string, message: string, extra: Record<string, unknown> = {}) {
-    super(message)
-    this.name = 'CliCommandError'
-    this.code = code
-    this.extra = extra
-  }
-}
+export { CliUsageError, CliCommandError } from './errors.ts'
+import { CliUsageError, CliCommandError } from './errors.ts'
 
 /** Flags that are booleans even when `--flag value` syntax would otherwise apply. */
-const BOOLEAN_ONLY = new Set(['json', 'help', 'writer-stopped', 'workspace-revoked', 'allow-state-in-repo', 'unsafe-raw-digest', 'supersede-same-revision'])
+const BOOLEAN_ONLY = new Set(['apply-pending', 'auto-fix', 'json', 'help', 'writer-stopped', 'workspace-revoked', 'allow-state-in-repo', 'unsafe-raw-digest', 'supersede-same-revision',
+  'skip-demo', 'generate-backup-key', 'yes', 'update', 'defer', 'rollback', 'tutorial', 'accept-team-rules', 'dry-run', 'force', 'apply', 'replace', 'require-t3', 'server-env', 'no-active-t3-runs', 'dev', 'accept-data-contract', 'offline', 'synthetic', 'snapshot'])
 
 function parseArgs(argv: string[]): { json: boolean; help: boolean; command: string | null; bag: FlagBag } {
   const positionals: string[] = []
@@ -153,8 +150,18 @@ function assertStateOutsideGit(stateDir: string): void {
   }
 }
 
+/** --state-dir wins; otherwise --profile <dir> implies <dir>/state; otherwise the default profile state. */
+function stateDirFor(ctx: CliContext): string {
+  if (ctx.has('state-dir')) return path.resolve(ctx.value('state-dir'))
+  // A Flow profile may keep a migrated v1 state outside <profile>/state (setup --update --state-dir).
+  const root = ctx.has('profile') ? path.resolve(ctx.value('profile')) : process.env.T3_FLOW_PROFILE ? path.resolve(process.env.T3_FLOW_PROFILE) : null
+  const profileFile = path.join(root ?? path.dirname(defaultStateDir()), 'profile.json')
+  try { const p = JSON.parse(fs.readFileSync(profileFile, 'utf8')); if (p?.kind === 't3-flow-profile' && typeof p.paths?.stateDir === 'string' && path.isAbsolute(p.paths.stateDir)) return p.paths.stateDir } catch { /* no profile */ }
+  return root ? path.join(root, 'state') : defaultStateDir()
+}
+
 function openJournal(ctx: CliContext, signing = false): JournalHandles {
-  const stateDir = path.resolve(ctx.value('state-dir', { def: defaultStateDir() }))
+  const stateDir = stateDirFor(ctx)
   if (!ctx.flag('allow-state-in-repo')) assertStateOutsideGit(stateDir)
   const pubFile = path.join(stateDir, 'keys', 'owner_ed25519.pub.pem')
   const privFile = path.join(stateDir, 'keys', 'owner_ed25519.pem')
@@ -175,16 +182,37 @@ function openJournal(ctx: CliContext, signing = false): JournalHandles {
 
 type CommandFn = (ctx: CliContext) => Promise<number>
 const COMMANDS = new Map<string, CommandFn>([
+  ['fix', fix],
   ['approve', approve],
   ['revoke', revoke],
   ['status', status],
   ['ingest', ingest],
+  ['coordinate', coordinate],
   ['reconcile', reconcile],
   ['calibrate', calibrate],
   ['install', install],
+  ['setup', setup],
+  ['doctor', doctor],
+  ['configure', configure],
+  ['models', models],
+  ['projects', projects],
+  ['demo', demo],
+  ['start', start],
+  ['telemetry', telemetry],
+  ['claims', claims],
+  ['isolation', isolation],
+  ['dashboard', dashboard],
 ])
 
-const HELP = `t3-orchestration — Owner Trusted Local CLI
+const HELP = `t3-orchestration — T3 Multi-Agent Workflow (Flow) owner CLI
+
+Start here (Node.js 24+, Git; T3 Code 0.1.16 only for --via t3):
+  node cli/main.ts demo                 Synthetic CSV tutorial in an isolated temporary profile
+  node cli/main.ts setup                Interactive 8-step setup (method: manual | agent | tutorial; mode: solo | team)
+  node cli/main.ts setup --update       Install or update Flow; v1 state becomes Solo, Team stays Team
+  node cli/main.ts doctor               Environment readiness with fixes and retry commands
+  node cli/main.ts start --project <id> --issue <card.json> --score impact=3,urgency=2,confidence=2,effort=1
+  node cli/main.ts status               Readiness, runs, owner actions, journal and executor state
 
 Usage:
   node cli/main.ts [--json] <command> [flags]
@@ -192,10 +220,72 @@ Usage:
 
 Global flags:
   --help              Show this help and exit
-  --json              Emit a single machine-readable JSON object on stdout
+  --json              Emit a single machine-readable JSON object on stdout (no secrets)
+  --profile <dir>     Flow profile root (default ~/.t3-orchestration, env T3_FLOW_PROFILE); state is <dir>/state
 
-Commands and flags:
-  approve [--proposal <file> | --digest <sha256> --unsafe-raw-digest] [--run-id <id>] [--nonce <value>]
+Flow commands (v1.1):
+  setup [--method manual|agent|tutorial] [--mode solo|team] [--repo <path>] [--sha <commit>] [--project <id>]
+        [--allowed-paths a,b] [--blocked-paths a,b] [--snapshot-paths a,b] [--tests suite,..] [--model role=model:family]
+        [--max-calls N] [--max-duration-ms N] [--max-concurrency N] [--approval-ttl-sec N] [--max-cost-usd N]
+        [--accept-team-rules] [--answers <file.json>] [--t3-executable <path>] [--yes] [--replace] [--skip-demo]
+        [--model-fallback role=model:family] [--model-escalation role=model:family]
+        [--escalation-mode role=manual|auto] [--escalation-triggers role=trigger[+trigger...]]
+    Setup and update verify an unsigned demo in a temporary profile unless you pass --skip-demo.
+    --answers without --yes only prints the summary (exit 3). An answers file never confirms,
+    accepts team rules or chooses the T3 launcher: those stay flags typed by the owner. It also cannot
+    enable test execution (syntheticFixture), choose trusted reviewer models or replace an existing
+    test suite; the summary lists every project and suite the save would change.
+    8 steps: environment, method, project+mode+isolated T3 profile, repository+SHA, permissions+tests,
+    models+independent review, limits, summary → confirm → save → self-check. Cancel writes nothing (exit 3).
+  setup --update [--state-dir <v1 state>] [--t3-workflows-dir <v1 install>] [--t3-base-dir <dir>]
+                 [--no-active-t3-runs] [--expect-manifest <sha256>] [--dev] [--skip-demo]
+    Installs the pinned Flow version (integrity checked against flow-manifest.json in a release),
+    keeps keys, journals, policies and project modes; with active runs — or when T3 cannot be
+    asked about its runs — the update is staged until rerun (--no-active-t3-runs: owner confirms none).
+  doctor [--project <id>] [--require-t3] [--offline]
+  configure --project <id> [setup flags] [--mode solo] [--independent-review on|off] [--distinct-family on|off] [--yes]
+  configure --add-suite <suite.json> --yes | --apply | --rollback --yes | --apply-pending [--yes]
+    Use --yes --defer to stage blocked configuration or project changes. Review with configure --apply-pending.
+    If T3 is unreachable, use --no-active-t3-runs only after confirming no T3 runs are active.
+  models [--project <id>] | models --add <model,..> --yes | --remove <model,..> --yes
+  projects [list] | projects add ... | projects remove --project <id> --yes
+  projects accept-rules --project <id> [--sha <commit>] --yes      Pin .orchestration/team.json from a commit
+  demo [--mode solo|team] [--profile <dir>]
+  start --project <id> (--issue <card.json> | --tutorial) [--score ...] [--via local|t3]
+  start --project <id> --claim-issue <n> --score ... [--via local]   Work on your claimed GitHub issue (see claims)
+  start --resume <runId> | start --decide <runId> --choice proceed_local_approval|research_note_only|defer|reject
+  start --tutorial [--auto-fix | --patch <file>]   Local triage and prepare a revision for owner review
+  fix --run-id <local-id> (--auto-fix | --patch <file> | --apply --approval-id <id> --nonce <nonce>)
+  start --close <runId> [--force]      End a run that no longer runs (T3 runs: from T3's terminal state)
+  status [--run <id>] [--runs N] [--server-env]
+
+Observability (v1.2, Team only; Solo sends nothing):
+  dashboard [--mode solo|team] [--profile PATH] [--project ID] [--journal PATH] [--receiver-url URL]
+            [--token-file PATH] [--viewer-token-file PATH] [--host 127.0.0.1] [--port N] [--snapshot]
+    Team uses the receiver API and requires a separate --viewer-token-file for browser access.
+    Solo reads runs.sqlite on localhost only and sends no network traffic.
+  telemetry [status] | telemetry contract [--project <id>]
+  telemetry enable --project <id> --endpoint <url> --token-file <f> --recipient <name> --accept-data-contract --yes
+  telemetry disable --project <id> --yes | telemetry flush [--project <id>] | telemetry test --project <id>
+  telemetry watch --project <id>   Foreground worker for unattended retries until SIGINT/SIGTERM
+  node server/telemetry-receiver.ts --db <file> --tokens <file.json> [--port N]   Local test receiver (127.0.0.1)
+
+Collaboration (v1.3; GitHub is read-only, no assign/comment/push/PR/merge/deploy):
+  claims configure --project <id> --claims-url <url> --token-file <file> --actor <name>
+        [--host <host> --repo-id owner/name] [--repo-path owner/name] [--github-url <url>] [--github-token-file <file>] [--yes]
+  claims claim --project <id> --issue <n> [--run-id <id>]
+  claims status|renew|release|cancel|recover --project <id> --issue <n>
+  claims keep-alive --project <id> --issue <n> [--max-duration-ms <ms>]
+  claims transfer --project <id> --issue <n> --to <actor> --to-alias <alias> --yes
+  claims ci-verify --repo <path> --sha <sha> --trusted-policy <file> --report <file>
+  node server/claims-server.ts --db <file> --projects <file.json> [--port N] [--lease-ms N]   Local claims registry (127.0.0.1)
+
+OS Isolation (Linux bubblewrap / Windows AppContainer):
+  isolation [status]                    Check OS isolation availability (Linux bubblewrap / Windows AppContainer; prepares local launcher cache on Windows)
+  isolation probe                       Prove isolation with a disposable work directory
+
+Owner commands (v1, unchanged):
+  approve [--patch <file>] [--proposal <file> | --digest <sha256> --unsafe-raw-digest] [--run-id <id>] [--nonce <value>]
           [--action <name>] [--ttl-sec <sec>] [--owner <subject>] [--state-dir <dir>]
     Owner signs an approval claim (Ed25519 keypair generated in <state-dir>/keys and
     never echoed) and records it in the trusted SQLite journal. With --proposal the
@@ -208,6 +298,8 @@ Commands and flags:
     Inspects the journal: approvals, revocations, intents, project locks, receipts,
     reconciliations, audit-chain verification and the writes_frozen flag.
 
+  coordinate --project <id> --op <action> [--input <json>] [--worktree <path>] --profile <dir> --json
+    Actions include evidence-collect and evidence-watch.
   ingest --input <issues.json> | --manual-title <text> [--manual-body <text>]
          [--manual-uuid <uuid>] [--project <name>] [--state-dir <dir>]
          [--host <host>] [--repo-id <id>] [--threshold <0..1>]
@@ -220,7 +312,9 @@ Commands and flags:
             [--state-dir <dir>] [--target-repo <path>]
     Fenced reconciliation of an interrupted intent (refuses without the proof flags).
   reconcile --backup <dest-file> [--state-dir <dir>]
-    Backs up the journal using SQLite VACUUM INTO and reports its checkpoint sequence.
+    Backs up the journal (SQLite backup API) and reports its checkpoint sequence.
+  reconcile --encrypted-backup <file> --backup-key-file <file> [--generate-backup-key] [--witness-out <file>]
+  reconcile --restore-encrypted <file> --restore-dir <dir> --backup-key-file <file> --witness-file <file>
   reconcile --restore-check <backup-file> --restore-dir <dir> [--witness-file <file>] [--witness-seq <n> --witness-hash <hash> --witness-state-hash <hash>]
     Restores a snapshot into a separate dir and reports rollbackDetected / writesFrozen.
 
@@ -228,12 +322,14 @@ Commands and flags:
     Dedup threshold calibration on 20 train / 10 test labeled pairs (needs >= 30),
     plus top-5 owner-ranking agreement on 20 scored cards.
 
-  install --t3-workflows-dir <dir> [--check-config <triage.ts>] [--settings-path <file>]
+  install --t3-workflows-dir <dir> [--check-config <triage.ts>] [--settings-path <file>] [--defer] [--rollback]
+          [--t3-base-dir <dir>] [--no-active-t3-runs]
     Validates triage.ts, installs versioned loader shims for workflows/triage.ts,
     workflows/fix.ts and workflows/lib/ into <dir>/workflows. NEVER edits the user's
     global settings.json; prints manual Labs-verification instructions.
 
-See docs/FIRST_RUN.md for the owner approval walkthrough.
+Exit codes: 0 ok · 1 failed check or error · 2 usage · 3 canceled by the owner.
+See README.md and docs/FIRST_RUN.md.
 `
 
 const stdoutWrite = process.stdout.write.bind(process.stdout)
@@ -285,10 +381,13 @@ async function main(argv: string[]): Promise<number> {
       return 1
     },
     openJournal: (signing) => openJournal(ctx, signing),
-    stateDir: () => path.resolve(ctx.value('state-dir', { def: defaultStateDir() })),
+    stateDir: () => stateDirFor(ctx),
   }
   try {
-    return await fn(ctx)
+    try { return await fn(ctx) }
+    finally {
+      if (command === 'start' || command === 'coordinate') await autoDelivery(ctx)
+    }
   } catch (e) {
     if (e instanceof CliUsageError) {
       if (json) process.stdout.write(JSON.stringify(redactStructured({ ok: false, command, code: 'USAGE', error: e.message })) + '\n')
@@ -298,6 +397,12 @@ async function main(argv: string[]): Promise<number> {
     if (e instanceof CliCommandError) {
       if (json) process.stdout.write(JSON.stringify(redactStructured({ ok: false, command, code: e.code, error: e.message, ...e.extra })) + '\n')
       else process.stderr.write(`Error [${e.code}]: ${e.message}\n`)
+      return 1
+    }
+    if (e instanceof JournalDivergedError) {
+      const fix = 'Stop and investigate: the run journal (state/journal/runs.sqlite) no longer contains the head recorded in journal/head.json. Restore both from the same backup; status shows the audit chain.'
+      if (json) process.stdout.write(JSON.stringify(redactStructured({ ok: false, command, code: e.code, error: e.message, fix })) + '\n')
+      else process.stderr.write(`Error [${e.code}]: ${e.message}\nFix: ${fix}\n`)
       return 1
     }
     const msg = e instanceof Error ? e.message : String(e)

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "description": "Expected result of `node cli/main.ts demo` (deterministic triage of the synthetic CSV issue). Compared field by field; the digest depends on run ID and time and is not compared.",
+  "route": "local_fix_proposal",
+  "status": "waiting_owner",
+  "allowedPaths": ["src/csv.ts"],
+  "requiredTests": [
+    "headered input skips only its header and retains data rows",
+    "headerless input keeps its first row",
+    "UTF-8 BOM is removed without changing the first row",
+    "UTF-8 BOM is stripped from parsed header and headerless first cell"
+  ],
+  "reproduced": true,
+  "failingTests": [
+    "headerless input keeps its first row",
+    "UTF-8 BOM is stripped from parsed header and headerless first cell"
+  ],
+  "impactScope": "1 source file(s): src/csv.ts",
+  "riskLevel": "low"
+}

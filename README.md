@@ -1,144 +1,194 @@
-<h1 align="center">
-  <img src="docs/workflow.svg" width="100%" alt="T3 Multi-Agent Workflow — Investigate in parallel. Approve a local fix.">
-</h1>
+# T3 Multi-Agent Workflow
 
-<p align="center">
-  <a href="#set-up-with-your-ai-agent">Set up with AI</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="docs/FIRST_RUN.md">Windows walkthrough</a> &nbsp;·&nbsp;
-  <a href="examples/csv-first-row">CSV example</a> &nbsp;·&nbsp;
-  <a href="#trust-boundaries">Trust boundaries</a> &nbsp;·&nbsp;
-  <a href="LICENSE">MIT license</a>
-</p>
+[Flow Team 1.7.0 installation and upgrades](docs/COORDINATOR.md) · [Automatic delivery and diagnostics](docs/OBSERVABILITY.md)
 
-**T3 Multi-Agent Workflow** takes an issue through parallel research, an owner decision, and a tested local fix using [T3 Code](https://github.com/pingdotgg/t3code). Stop at a research note or supply a patch for review. Your original checkout stays untouched.
+Flow 1.7.0 supports one shared Team coordinator and consent-based telemetry. Solo works offline. A read-only receiver dashboard can be deployed separately.
 
-> [!IMPORTANT]
-> **Trusted pilot for Windows.** Use synthetic data and a repository you explicitly allow and pin to a commit. The example uses a real T3 server with deterministic checks and a supplied patch. Running arbitrary code requires stronger isolation.
+Проект собирает снимки GitHub Issues или ручные карточки, помогает исследовать их через T3 Workflows и подготавливает локального кандидата. Одобрение записи принимает отдельный локальный CLI владельца. Кандидат `READY` остаётся локальным до отдельного решения владельца.
 
-## Set up with your AI agent
+## С чего начать
 
-**First time here?** Paste this into a coding agent that can read files and run commands on your Windows machine. You can start before cloning. Your agent can set up the demo even if you have no model provider connected to T3.
-
-```text
-Help me set up https://github.com/cl4uneck/t3-agent-workflow on this computer.
-Read AGENTS.md and docs/AI_SETUP.md first. Use my language and ask one question at a time.
-Check my tools, recommend a setup and show me the paths and costs before making changes.
-Start with the synthetic CSV demo in a new isolated profile. Ask before writing or running it.
-Keep my usual T3 profile intact. No paid calls, secrets, signing or approvals on my behalf.
-Verify the result, tell me what is still missing and show me how to resume.
-```
-
-Choose a quick local test or connect an isolated T3 server. On the full demo, the agent stops when **T3 asks you to review the proposal**. You decide whether to continue. The default demo makes no model calls through T3. Your own coding assistant may have its own charges.
-
-You can come back to the same assistant later. Try asking:
-
-- “Resume my CSV demo and show me what T3 is waiting for.”
-- “Set up research only. Keep repository tests off and leave the target unchanged.”
-- “Check which of my T3 models can review independently. Show me the economical settings before saving anything.”
-
-[Agent instructions](docs/AI_SETUP.md) · [Models and budgets](docs/CONFIGURATION.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Manual setup](docs/FIRST_RUN.md)
-
-## Quick start
-
-Try the [CSV example](examples/csv-first-row) with **Node.js 24** and **Git**. No package install, API key, or running T3 server is needed for this step.
-
-```powershell
-git clone https://github.com/cl4uneck/t3-agent-workflow.git "$HOME\t3-agent-workflow"
-Set-Location -LiteralPath "$HOME\t3-agent-workflow"
-node --test tests/examples.test.ts
-```
-
-**Expect three passing tests.** The example reproduces a missing first row, applies a two-line fix in a temporary repository, and verifies that the first record survives. It also checks the research note and proposal formats.
-
-**Ready to try T3?** Follow the [owner walkthrough](docs/FIRST_RUN.md) to start an isolated T3 Code 0.1.16 profile, inspect the proposal, sign one action, and see the resulting Git diff. The walkthrough uses two PowerShell windows and keeps your existing profile intact.
-
-## How it works
-
-| Stage | What happens | What you get |
-| --- | --- | --- |
-| **Intake** | Import a GitHub issue snapshot or a manual card. Track revisions, flag related issues and check dependencies. | A local queue with stable identities |
-| **Research** | Two branches examine reproduction and impact in parallel on a filtered snapshot. An independent check examines the findings. | A note with sources, hypotheses and open questions |
-| **Decision** | Review the base commit, file scope, limits, tests and expiry. Continue, keep the note, defer or reject. | A proposal and its SHA-256 digest |
-| **Approval** | Submit a patch to a separate fix run. Use your local Ed25519 key to sign an approval bound to that run and proposal. | A single-use approval reference |
-| **Verification** | Apply the patch in a separate workspace. Run the configured tests and check the candidate independently. | A local commit, diff hashes, test report and review |
-
-### Two workflows, one owner
-
-[`t3_multi_agent_triage`](workflows/triage.ts) asks for a decision in T3. Choosing to proceed leaves the target unchanged. [`t3_multi_agent_fix`](workflows/fix.ts) waits for a separate signed approval before applying the supplied patch.
-
-You control the handoff between steps. Importing an issue does not start a run. The fix workflow expects a patch as input. A successful candidate stays local for inspection. There is no automatic push, pull request, merge or deployment.
-
-| Mode | Research and review | Setup |
-| --- | --- | --- |
-| `deterministic` | Reproduce the CSV bug and check the candidate with local rules. | Use the [included fixture](examples/csv-first-row) and walkthrough. |
-| `agent` | T3 agents examine the snapshot and review evidence using explicit models. | Configure the [snapshot project, independent reviewers and budget](docs/CONFIGURATION.md) in trusted server policy. |
-
-## Inspect the result
-
-A completed T3 run can still contain a rejected proposal. Check `run.result` before accepting a candidate. A successful local run includes these fields.
-
-```json
-{
-  "ok": true,
-  "phase": "READY",
-  "candidateWrites": 1,
-  "targetWrites": 0,
-  "testReport": { "complete": true, "failed": 0, "skipped": 0 },
-  "review": { "verdict": "clean", "findings": [] }
-}
-```
-
-Use `receipt.workspacePath`, `receipt.baseSha` and `receipt.candidateSha` to inspect the exact diff. The [last step of the walkthrough](docs/FIRST_RUN.md#5-check-the-result) shows the commands.
-
-## Owner CLI
+Нужны Node.js 24+ и Git. T3 Code 0.1.16 нужен только для запуска через Workflows (`--via t3`).
 
 ```sh
-node cli/main.ts --help
+node cli/main.ts demo      # учебный CSV во временном профиле: предложение, журнал, ID запуска
+node cli/main.ts setup     # настройка: самостоятельно, через своего ИИ-агента или учебный пример; Solo или Team
+node cli/main.ts doctor    # что не готово и как исправить
 ```
 
-| Command | Purpose |
+Режим **Solo** — по умолчанию и для обновлённых установок v1: без сервера, учётной записи и телеметрии. **Team** включается явно для проекта по общим правилам `.orchestration/team.json` ([TEAM.md](docs/TEAM.md)). Все команды — в [быстром пути первого запуска](docs/FIRST_RUN.md#0-быстрый-путь-v11) и `node cli/main.ts --help`.
+
+Другие возможности:
+
+- Доставка событий и отметка «последнее подтверждено» в Team, только после согласия на состав данных: [OBSERVABILITY.md](docs/OBSERVABILITY.md).
+- Встроенная read-only панель для данных Team через свой receiver и для локального Solo-журнала: [руководство по наблюдаемости](docs/OBSERVABILITY.md#read-only-dashboard).
+- Назначение задачи одному исполнителю, проверка в GitHub только на чтение, проверка CI по SHA: [COLLABORATION.md](docs/COLLABORATION.md).
+- OS isolation: `node cli/main.ts isolation status` and `node cli/main.ts isolation probe` (Linux `bwrap`, Windows `AppContainer`). The Ed25519 release signature is verified using `flow-manifest.sig`.
+
+**Доверенный пилот.** Один владелец, синтетические данные и разрешённая копия репозитория с закреплённым SHA. Ручной путь v1 описан в [пошаговом примере CSV в PowerShell](docs/FIRST_RUN.md).
+
+```text
+Недоверенный Issue
+       │ снимок и очистка; без .git
+       ▼
+T3 Workflows: параллельное исследование ── ask/диалог с владельцем
+       │ доверенное серверное состояние задаётся env (не payload)
+       ▼
+Доверенный локальный CLI владельца ── Ed25519-подпись
+       │
+       ▼
+SQLite TrustedExecutor: BEGIN IMMEDIATE + Witness против отката
+       │ Detached Apply → тестовый runner с очищенным окружением
+       ▼
+Независимая проверка кандидата
+       │ только при совпадении свидетельств
+       ▼
+Локальный кандидат READY
+```
+
+## Что делает приложение
+
+| Этап | Действие и результат |
 | --- | --- |
-| `install` | Validate configuration and install versioned workflow loaders without modifying global settings. |
-| `ingest` | Import issue JSON or a manual card and report queue changes. |
-| `calibrate` | Compare duplicate detection and priority ranking with owner labels. |
-| `approve` · `revoke` | Sign an action for a specific fix run or revoke an approval. |
-| `status` | Inspect the local journal, receipts, locks and audit chain. |
-| `reconcile` | Back up the journal, verify a restore or reconcile an interrupted write with evidence. |
+| Вход | `ingest` принимает файл JSON или ручную карточку с постоянным UUID. Ядро поддерживает чтение GitHub Issues, пагинацию, курсор и повторную сверку. PR исключаются. Очередь хранит ревизии, различает повторные и запоздалые события. |
+| Отбор | Точные повторы объединяются по идентификатору. Для похожих задач предлагается связь. Оценка опирается на влияние, срочность, уверенность и трудоёмкость. Проверяются зависимости и циклы. `calibrate` сравнивает результаты с разметкой владельца. |
+| Исследование | `t3_multi_agent_triage` готовит снимок без Git-метаданных, параллельно проверяет воспроизведение и влияние, собирает источники, гипотезы, альтернативы и разногласия. После проверки возвращает записку или предложение с SHA базы, границами, тестами, сроком и digest. |
+| Решение | На вопрос `owner-proposal` можно оставить только записку, отложить или отклонить задачу, а при наличии предложения перейти к локальному согласованию. Этот ответ не разрешает запись. |
+| Применение | Для `t3_multi_agent_fix` владелец передаёт проверенные предложение, digest и готовый патч. `approve` подписывает допуск для конкретного запуска, `revoke` отзывает его. Исполнитель контролирует пути, лимиты, актуальность базы и право записи, сохраняет намерение и квитанцию. |
+| Приёмка | Изменения применяются в отдельном рабочем каталоге. Тесты из доверенной политики и независимая проверка относятся к одному кандидату. Успех даёт `READY`, SHA, хеши патча и diff, путь к кандидату, отчёт тестов и заключение. |
+| Эксплуатация | `status` показывает разрешения, отзывы, намерения, блокировки, счётчики и целостность журнала. `reconcile` поддерживает резервное копирование, проверку восстановления и сверку после подтверждённой остановки писателя. |
 
-## Trust boundaries
+В режиме `deterministic` пример использует локальные проверки и готовый патч CSV. Flow 1.7.0 включает нейтральный self-hosted адаптер живых инструментов агента с изоляцией ОС: `isolation/agent-tool.ts`, подключённый через `workflows/lib/agent-runtime.ts`. В Windows он работает через AppContainer и Job Object без прав администратора и ограничивает память, процессы, время, вывод и временную область; в Linux использует `bwrap` и `prlimit`. Режим `agent` остаётся fail-closed с `ISOLATION_UNAVAILABLE`, пока `probeIsolation()` не подтвердит изоляцию ОС и `createSandboxedAgentAdapter(...)` не получит настроенную точку входа worker, закреплённую SHA-256. Ненастроенные вызовы T3 `agent.try()` также fail-closed. На Windows проверен синтетический CSV end-to-end цикл `triage` → `auto-fix` → ручное одобрение Ed25519 → изолированные тесты → независимая проверка между семействами моделей → локальная приёмка `READY`; эталонные патчи исключены из входных данных. Подключение внешних поставщиков моделей оператор настраивает отдельно, со своими учётными записями и лимитами; повторная проверка на нативном Linux `bwrap` зависит от платформы. Импорт очереди не запускает работу и не генерирует патч. Передача данных между CLI, triage и fix остаётся за владельцем.
 
-- **Server policy** pins the target, base commit, allowed snapshot paths and test suite. Set `T3_WORKFLOW_STATE_DIR` and `T3_WORKFLOW_POLICY_FILE` before launching the server. Keep state and keys outside the repository.
-- **Owner approval** binds the fix run ID, proposal digest, nonce, action and expiry. Review the patch before signing. The workflow receives the approval reference. Keep the private key local.
-- **Local execution** uses a separate workspace and a filtered environment. These measures do not enforce OS-level filesystem or network isolation. Keep secrets out of the input, repository, logs and issue reports.
-- **Recovery** uses a SQLite journal and a separate witness file. On `UNKNOWN`, `CONFLICT` or frozen writes, stop writers, preserve evidence and inspect `status` before taking further action. Keep a protected, independently stored copy of the matching witness when backing up.
+Для Team-развёртываний координатора опция `hosted.allowDisjointBase` включается только по явному выбору оператора; см. [настройку координатора](docs/COORDINATOR.md).
 
-<details>
-<summary><strong>Repository map and test commands</strong></summary>
+## Структура
 
-| Path | Contents |
-| --- | --- |
-| [`triage.ts`](triage.ts) | Validated example configuration |
-| [`workflows/`](workflows) | T3 definitions, snapshot handling and research helpers |
-| [`engine/`](engine) | Queue, policies, state transitions, executor, audit and recovery |
-| [`cli/`](cli) | Local owner commands |
-| [`paths/`](paths) | Research note and fix proposal formats |
-| [`examples/`](examples) | Synthetic CSV project, issue, tests and patch |
-| [`presets/`](presets) | Optional model budget limits |
-| [`tools/check-policy.mjs`](tools/check-policy.mjs) | Local triage policy check before starting T3 |
-| [`tests/`](tests) | Contract, unit, integration and recovery checks |
+```text
+triage.ts                 проверяемая конфигурация пилота
+flow.json                 версия Flow и проверенные версии Node/T3
+shared/                   схема правил команды (.orchestration/team.json)
+engine/                   доменная логика, исполнитель, журнал и проверки
+workflows/                определения T3 (triage.ts, fix.ts) и вспомогательный код
+paths/                    заметка исследования и локальный кандидат
+cli/                      доверенные команды владельца
+telemetry/ server/        схема событий, очередь доставки; тестовые приёмник и реестр назначений
+collab/                   назначения, GitHub только на чтение, проверка CI
+isolation/                OS sandbox checks
+tools/                    сборка выпуска
+examples/csv-first-row/   безопасный синтетический пример
+tests/                    контрактные, модульные и интеграционные тесты
+docs/                     первый запуск, настройка и эксплуатация
+```
 
-For the full suite, install T3 Code 0.1.16 on Windows and put `t3.cmd` on PATH. Run from the repository root.
+## Требования
+
+- Node.js 24+ (нативное удаление типов TypeScript и `node:sqlite`).
+- Git.
+- Проверенная версия T3 Code для Workflows и живых проверок — 0.1.16. Для локального CLI запущенный сервер не нужен.
+- Дополнительные npm-пакеты не требуются.
+
+## Доверенное серверное состояние
+
+Workflows `t3_multi_agent_triage` и `t3_multi_agent_fix` не доверяют тому, что передано в payload. Сервер T3 задаёт в своём окружении два обязательных абсолютных пути, и только они определяют границы доверия:
+
+- **`T3_WORKFLOW_STATE_DIR`** — единственный доверенный корень: журнал исполнителя `executor.sqlite`, ключ владельца `keys/`, рабочий каталог `work/`, снимки и кандидаты. Любой payload со `stateDir`, не совпадающим с этим корнем, отклоняется (`trustedStateDir`) до выполнения шага, поэтому подменить каталог состояния извне нельзя.
+- **`T3_WORKFLOW_POLICY_FILE`** — абсолютный путь к JSON-политике внутри `<T3_WORKFLOW_STATE_DIR>/config`. Только из неё читаются тестовые наборы (`testSuites`), флаг запуска синтетических тестов (`allowSyntheticFixtureTests`), авторская политика, модель независимого ревьюера и конфигурация `agentProject`. Payload не может выбрать тестовый набор, задать команду или подменить модель ревьюера: `testSuitesFromPayload` ищет `suiteId` именно в серверной политике и требует подписанный `requiredTests` из предложения.
+
+Ключ владельца для проверки подписи в `fix` читается только из `<stateDir>/keys/owner_ed25519.pub.pem`, а не из payload. Итог: внешний вызов не может подменить каталог состояния, тестовые наборы, ключ владельца или модель независимого ревью.
+
+## Быстрый старт
+
+Начни с [руководства для Windows](docs/FIRST_RUN.md). Оно разделяет временную проверку и ручной запуск с собственным состоянием. Для работы приложения не нужно повторять полный регресс.
+
+### Проверки для разработчика
+
+Из корня репозитория выполните полный набор v1 из 10 файлов (без `SKIP_LIVE_T3=1`):
+
+```sh
+node --test --test-concurrency=1 tests/contract.test.mjs tests/m1-core.test.ts tests/m2-queue.test.ts tests/m3-workflows.test.ts tests/m4-executor.test.ts tests/m4-security.test.ts tests/m5-gates.test.ts tests/m6-recovery.test.ts tests/cli.test.ts tests/examples.test.ts
+```
+
+Полный последовательный прогон v1 и всех дополнений v1.1–v1.4 в PowerShell из Git-копии с Node.js 24 и T3 Code 0.1.16. Для изоляции на уровне ОС используются bubblewrap (`bwrap`) в Linux и встроенный AppContainer в Windows.
 
 ```powershell
 Remove-Item Env:SKIP_LIVE_T3 -ErrorAction SilentlyContinue
-node --test --test-concurrency=1 tests/contract.test.mjs tests/m1-core.test.ts tests/m2-queue.test.ts tests/m3-workflows.test.ts tests/m4-executor.test.ts tests/m4-security.test.ts tests/m5-gates.test.ts tests/m6-recovery.test.ts tests/cli.test.ts tests/examples.test.ts tests/setup.test.mjs
+$files = Get-ChildItem tests -File | Where-Object Name -Match '\.test\.(ts|mjs)$' | Sort-Object Name
+node --test --test-concurrency=1 $files.FullName
+$LASTEXITCODE
 ```
 
-The integration tests use isolated T3 profiles and temporary Git repositories. They cover forged approval rejection, signed local application, forced restart, workflow migration and a 24-hour simulation using a virtual clock.
 
-</details>
+CSV-пример можно запустить отдельно:
 
-## License
+```sh
+node --test tests/examples.test.ts
+```
 
-[MIT](LICENSE) · Independent project for T3 Code.
+Он создаёт одноразовый временный Git-репозиторий: проверяет ожидаемый отказ тестов до патча и успех после. Сеть, токены и push не используются. См. [описание примера](examples/csv-first-row/README.md) и [прохождение](examples/csv-first-row/walkthrough.md).
+
+### Установка определений T3
+
+```sh
+node cli/main.ts install --t3-workflows-dir "$HOME/t3-synthetic-first-run/install" --json
+```
+
+Команда валидирует корневой `triage.ts` и сохраняет версионированную копию исходников. В `install/workflows` появляются загрузчики `triage.ts`, `fix.ts`, `lib/research.ts`, `lib/snapshot.ts` и манифест `VERSION.json` с SHA и хешами файлов. Для `T3CODE_WORKFLOWS` используй значение `workflowsDir` из ответа установщика. Глобальный `settings.json` не меняется. При необходимости включи Workflows вручную в Settings → Labs отдельного профиля.
+
+### Локальные команды владельца
+
+CLI по умолчанию хранит ключи и состояние вне Git checkout в `%USERPROFILE%/.t3-orchestration/state` (Windows) или `$HOME/.t3-orchestration/state`. Для демонстрации задай отдельный `STATE` вне репозитория. `ingest` принимает объект или массив JSON и возвращает путь к очереди и итоги импорта. `status` отдельно проверяет журнал исполнителя. Примеры ниже используют синтаксис sh. Для передачи JSON в Windows через `t3.cmd` используй [инструкцию PowerShell](docs/FIRST_RUN.md).
+
+```sh
+node cli/main.ts ingest --input examples/csv-first-row/issues/issue-1.json --project csv-demo --state-dir "$STATE"
+node cli/main.ts status --state-dir "$STATE"
+```
+
+Для ожидающего `t3_multi_agent_fix` укажите путь к проверенному предложению в `PROPOSAL`, ID этого запуска в `FIX_RUN_ID` и значение серверного `T3_WORKFLOW_STATE_DIR` в `STATE`. CLI создаёт Ed25519-ключ владельца в каталоге состояния.
+
+```sh
+node cli/main.ts approve --proposal "$PROPOSAL" --run-id "$FIX_RUN_ID" --action apply_local_patch --state-dir "$STATE" --json
+```
+
+Когда запуск ожидает `local-approval-ref`, подставьте `approvalId` и `nonce` из успешного ответа в JSON ниже. В `T3_BASE_DIR` укажите каталог, с которым запущен этот экземпляр T3.
+
+```sh
+t3 workflow signal '{"approvalId":"<approvalId>","nonce":"<nonce>"}' --run "$FIX_RUN_ID" --wait local-approval-ref --base-dir "$T3_BASE_DIR"
+```
+
+T3 проверяет подписанное разрешение по ID запуска, digest предложения, nonce и действию. Без `--nonce` CLI генерирует nonce. Без `--run-id` используется ручной режим `manual`, который не подходит для другого ожидающего запуска. Для сырого digest вместо предложения требуется `--unsafe-raw-digest`.
+
+Только для отзыва разрешения укажите его ID в `APPROVAL_ID` и выполните отдельную команду.
+
+```sh
+node cli/main.ts revoke --approval-id "$APPROVAL_ID" --reason "отозвано владельцем" --state-dir "$STATE"
+```
+
+Остальные проверяемые операции:
+
+```sh
+node cli/main.ts reconcile --backup <backup.sqlite> --state-dir "$STATE"
+node cli/main.ts reconcile --intent-id <id> --writer-stopped --workspace-revoked --fence-hash <hash> --fenced-by <name> --stopped-at <time> --state-dir "$STATE"
+node cli/main.ts reconcile --restore-check <backup.sqlite> --restore-dir <dir> --witness-seq <n> --witness-hash <hash> --witness-state-hash <hash>
+node cli/main.ts calibrate --pairs <labeled-pairs.json> --cards <labeled-cards.json>
+```
+
+Для `--restore-check` допустимы `--witness-file` либо все три значения `--witness-seq`, `--witness-hash` и `--witness-state-hash`. Флаги ограждения для незавершённого intent соответствуют `node cli/main.ts --help`. `calibrate` требует размеченные данные: не менее 30 пар (20 для настройки и 10 контрольных) и 20 карточек владельца. Восстановление резервной копии запускайте в новый каталог с независимым witness. См. `node cli/main.ts --help`.
+
+## Восстановление и эксплуатация
+
+- `UNKNOWN` означает, что результат действия не подтверждён: остановите дальнейшие записи, сохраните артефакты и сверяйте фактическое состояние workspace и журнал. Не повторяйте действие вслепую.
+- `CONFLICT` требует ручной проверки конкурирующих событий/свидетельств и нового согласования; не переводите его вручную в готовность.
+- При `writes_frozen`/`WRITES_FROZEN` остановите писателей и сохраните каталог состояния средствами ОС для расследования: скопируйте `executor.sqlite`, `executor.sqlite-wal`, `executor.sqlite-shm` и `witness.json`, сохраняя `writes_frozen`. Затем восстановите последний доверенный backup, созданный до инцидента и хранящийся вне `stateDir` или в `<stateDir>/backups/`, в новый пустой каталог: `node cli/main.ts reconcile --restore-check <prev-backup.sqlite> --restore-dir <fresh-dir> --witness-file <witness.json> --json`. Вместо файла witness можно передать `--witness-seq`, `--witness-hash` и `--witness-state-hash`. Перед возобновлением убедитесь, что `witnessComplete: true` и `writesFrozen: false`; не сбрасывайте `writes_frozen` вручную. Несовпадение witness или откат оставляет запись замороженной.
+- Для незавершённого intent сверка требует доказательств остановки writer и отзыва доступа workspace, а также hash доказательства, исполнителя и времени. Без полного fencing разрешение не снимается.
+- Делай резервную копию через `reconcile --backup` при остановленных писателях. Исполнитель использует SQLite `VACUUM INTO`. Сохраняй соответствующий `witness.json` отдельно от базы и сверяй при восстановлении. При расхождении проверь состояние и не используй неподтверждённую пару.
+- Меняйте workflow по правилу `v1 → v2`: создайте новую версионированную копию, не перезаписывайте определение, нужное активным запускам. Сверьте версии схемы и определения до возобновления старых запусков.
+- В Windows храните состояние вне checkout и ограничьте ACL каталога `keys/` и состояния владельцем. CLI создаёт ключи с ограниченными правами и применяет ACL на Windows; проверьте фактические наследуемые ACL и резервные копии. Пути с пробелами/кириллицей допустимы; junction, UNC и выход за разрешённые пути требуют отказа.
+
+## Границы пилота и гарантии
+
+Нет автоматических push, PR, merge, deploy или включения Labs. Issue считается недоверенным вводом; T3 получает очищенный снимок без `.git`. Решение о записи и Ed25519-подпись принадлежат локальному владельцу CLI. Исполнитель сериализует транзакции через `BEGIN IMMEDIATE`, ведёт SQLite-журнал и witness для обнаружения отката; применение отделено от исследовательского workflow. Результат тестов и независимого ревью должен относиться к тому же кандидату.
+
+Секреты и приватные ключи не помещайте в Git, issue, предложения или логи. Не коммитьте каталоги состояния, базы и ключи. Без подтверждённой изоляции ОС запуск тестов из снимка заблокирован.
+
+Ключи владельца находятся в `keys/owner_ed25519.pem` и `keys/owner_ed25519.pub.pem`. Команды просмотра не загружают закрытый ключ. Для повторной доставки ручной карточки используй прежний `--manual-uuid`. При обновлении очереди сохраняй файл блокировки `<queuePath>.lock.db` рядом с JSON и обновляй всех писателей одновременно. При `QUEUE_RELEASE` с `queueCommitted: true` проверь очередь перед повтором.

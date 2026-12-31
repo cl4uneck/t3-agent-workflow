@@ -1,4 +1,5 @@
-// Queue reliability: intake, deduplication, scoring, dependencies, conflicts and budgets.
+// M2 · Проверка надёжности очереди по разделу 5 PLAN.md:
+// входы, качество (дедупликация, оценка), граф и конфликт, сеть и модели (бюджет).
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {

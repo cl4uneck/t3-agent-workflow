@@ -8,16 +8,21 @@ import { execFileSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalJson, computeProposalDigest, sha256Hex } from './canonical.ts';
+import { parsePatchBinding, verifyPatchMatchesBinding } from './patch-binding.ts';
 import type { ProposalRevision } from './types.ts';
 import { keyIdOf, verifyApprovalClaim } from './approval.ts';
 import type { ApprovalExpectation, SignedApprovalClaim } from './approval.ts';
 import { buildAuditEntry, verifyAuditChain, GENESIS_HASH } from './audit.ts';
 import type { AuditEntry } from './audit.ts';
-import { assertSafeRealPath, validateTreePaths, validateUnifiedPatch } from './paths-guard.ts';
+import { assertSafeRealPath, pathComponents, validateTreePaths, validateUnifiedPatch } from './paths-guard.ts';
+import { runIsolated } from '../isolation/sandbox.ts';
+import { windowsTestReporter } from '../isolation/windows.ts';
 import type { PathPolicy } from './paths-guard.ts';
 import { buildScrubbedEnv } from './sanitize.ts';
+import { readExecutorWitness, runWitnessPath, writeExecutorWitness } from './run-journal.ts';
 
 export const DEFAULT_WITNESS_FILENAME = 'witness.json';
 export const DEFAULT_OWNER_KEY_FILES = { priv: 'owner_ed25519.pem', pub: 'owner_ed25519.pub.pem' } as const;
@@ -52,9 +57,17 @@ export type ExecutorOptions = {
   /** Directory under which fresh detached candidate workspaces are created. */
   workRoot: string;
   journalMode?: 'DELETE' | 'WAL';
+  /** SQLite lock wait in milliseconds (default 8000, minimum 201). */
+  sqliteBusyTimeoutMs?: number;
+  /** Step D HEAD check budget (default 3000 ms). sqliteBusyTimeoutMs - receiptGitTimeoutMs must be >= 200. */
+  receiptGitTimeoutMs?: number;
+  /** Trusted synchronous HEAD reader for tests. Must honor the supplied deadline itself. */
+  receiptGitCheck?: (targetRepo: string, timeoutMs: number) => string;
   /** External file holding the highest checkpoint ever observed (anti-rollback witness). */
   witnessPath?: string;
   testSuites?: Record<string, TestSuitePolicy>;
+  /** Reloaded from trusted server state, never supplied by a workflow request. */
+  currentPolicyDigest?: (req: Pick<ApplyRequest, 'proposal' | 'action'>, signedTtlSec: number) => string | null;
   /** Trusted time source, injectable for deterministic testing. */
   clock?: () => number;
 };
@@ -97,7 +110,8 @@ export type Receipt = {
 
 export type ApplyFailureCode =
   | 'INVALID_SOURCE_BINDING' | 'NON_WRITE_ACTION' | 'PROPOSAL_EXPIRED' | 'WRITES_FROZEN' | 'APPROVAL_NOT_FOUND' | 'APPROVAL_REJECTED' | 'APPROVAL_REVOKED' | 'BASE_CHANGED' | 'PATCH_REJECTED'
-  | 'PROJECT_LOCKED' | 'RECONCILIATION_REQUIRED' | 'UNKNOWN_OUTCOME' | 'ABORTED_BEFORE_RESERVE' | 'REVOKED_AFTER_START';
+  | 'PROJECT_LOCKED' | 'RECONCILIATION_REQUIRED' | 'UNKNOWN_OUTCOME' | 'ABORTED_BEFORE_RESERVE' | 'REVOKED_AFTER_START'
+  | 'INVALID_PATCH_BINDING' | 'PATCH_BINDING_MISMATCH' | 'RECEIPT_CONFLICT';
 export type ApplyResult =
   | { ok: true; replayed: boolean; receipt: Receipt }
   | { ok: false; code: ApplyFailureCode; detail?: string; intentId?: string };
@@ -143,8 +157,8 @@ export type IntentRow = {
 };
 
 export type TestReport = {
-  suiteId: string; candidateSha: string; patchHash: string; generation: 1; exitCode: number | null; complete: boolean;
-  total: number; passed: number; failed: number; skipped: number; executedTests: string[];
+  suiteId: string; candidateSha: string; patchHash: string; generation: 1; exitCode: number | null; complete: boolean; invalid: boolean;
+  total: number; passed: number; failed: number; skipped: number; failedTests: string[]; executedTests: string[];
   runnerToolSha256: string; outputHash: string; timedOut: boolean; truncated: boolean;
 };
 
@@ -162,7 +176,7 @@ CREATE TABLE IF NOT EXISTS source_revisions (
   project_id TEXT NOT NULL, source_id TEXT NOT NULL, latest_digest TEXT NOT NULL, latest_approval_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL, latest_revision INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (project_id, source_id));
 CREATE TABLE IF NOT EXISTS approval_context (
-  approval_id TEXT PRIMARY KEY REFERENCES approvals(approval_id), project_id TEXT, source_id TEXT, proposal_expires_at INTEGER, source_revision INTEGER NOT NULL DEFAULT 1);
+  approval_id TEXT PRIMARY KEY REFERENCES approvals(approval_id), project_id TEXT, source_id TEXT, proposal_expires_at INTEGER, source_revision INTEGER NOT NULL DEFAULT 1, policy_digest TEXT);
 CREATE TABLE IF NOT EXISTS revocations (
   approval_id TEXT PRIMARY KEY REFERENCES approvals(approval_id), reason TEXT NOT NULL, actor TEXT NOT NULL, revoked_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS intents (
@@ -193,6 +207,7 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const ZERO_MODE = '000000';
 
 type Row = Record<string, unknown>;
+type JournalWitness = { checkpointSeq: number; auditHeadHash: string; stateCommitmentHash: string };
 function readAuditEntries(db: DatabaseSync): AuditEntry[] {
     return (db.prepare('SELECT * FROM audit_log ORDER BY seq').all() as Row[]).map((r) => ({
       seq: Number(r.seq), ts: String(r.ts), event: String(r.event), actor: String(r.actor), payload: JSON.parse(String(r.payload)),
@@ -264,6 +279,8 @@ function gitEnv(): Record<string, string> {
     ...buildScrubbedEnv(process.env),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '',
+    GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_PROTOCOL_FROM_USER: '0', GIT_ALLOW_PROTOCOL: 'file',
     GIT_AUTHOR_NAME: 'trusted-executor', GIT_AUTHOR_EMAIL: 'executor@local.invalid',
     GIT_COMMITTER_NAME: 'trusted-executor', GIT_COMMITTER_EMAIL: 'executor@local.invalid',
     GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
@@ -276,8 +293,8 @@ function binaryDiffHash(cwd: string, base: string, candidate: string): string {
     { cwd, env: gitEnv(), maxBuffer: 64 * 1024 * 1024, timeout: 60000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
 }
 
-function gitSync(cwd: string, args: string[], extraEnv: Record<string, string> = {}): string {
-  return execFileSync('git', [...GIT_PREFIX, ...args], { cwd, env: { ...gitEnv(), ...extraEnv }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+function gitSync(cwd: string, args: string[], extraEnv: Record<string, string> = {}, timeoutMs = 60_000): string {
+  return execFileSync('git', [...GIT_PREFIX, ...args], { cwd, env: { ...gitEnv(), ...extraEnv }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 type ProcResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean; truncated: boolean };
@@ -318,6 +335,42 @@ async function git(cwd: string, args: string[], input?: string): Promise<string>
   const r = await runProc('git', [...GIT_PREFIX, ...args], { cwd, env: gitEnv(), input });
   if (r.truncated || r.timedOut || r.code !== 0) throw new Error(`git ${args[0]} failed (${r.timedOut ? 'timeout' : r.truncated ? 'truncated' : r.code}): ${r.stderr.trim().slice(0, 400)}`);
   return r.stdout;
+}
+
+// Read raw blobs, avoiding checkout filters, archive attributes, ignored files
+// and Git metadata. Never materialize links or submodules, even temporarily.
+function exportCandidate(receipt: Receipt, dest: string): void {
+  const cwd = receipt.workspacePath;
+  const env = gitEnv();
+  const tree = gitSync(cwd, ['rev-parse', receipt.candidateSha + '^{tree}'], env).trim();
+  if (tree !== receipt.treeSha) throw new Error('candidate tree does not match receipt');
+  const files = gitSync(cwd, ['ls-tree', '-rlz', tree], env).split('\0').filter(Boolean).map(line => {
+    const m = /^(100644|100755) blob ([a-f0-9]{40}) +([0-9]+)\t(.+)$/.exec(line);
+    if (!m || /[\\\uFFFD]/.test(m[4]) || /(^|\/)\.git(\/|$)/i.test(m[4])) throw new Error('unsafe candidate tree');
+    return { name: m[4], id: m[2], size: Number(m[3]), mode: m[1] === '100755' ? 0o755 : 0o644 };
+  });
+  if (!validateTreePaths(pathComponents(files.map(f => f.name))).ok) throw new Error('unsafe candidate paths');
+  fs.mkdirSync(dest);
+  for (let start = 0; start < files.length;) {
+    let end = start, bytes = 0;
+    while (end < files.length && bytes < 8 * 1024 * 1024) bytes += files[end++].size + 64;
+    const batch = files.slice(start, end);
+    const data = execFileSync('git', [...GIT_PREFIX, 'cat-file', '--batch'], {
+      cwd, env, windowsHide: true, timeout: 60000, maxBuffer: bytes, input: batch.map(f => f.id + '\n').join(''),
+    });
+    let offset = 0;
+    for (const file of batch) {
+      const header = file.id + ' blob ' + file.size + '\n';
+      if (data.toString('ascii', offset, offset + header.length) !== header) throw new Error('invalid candidate blob');
+      offset += header.length;
+      if (data[offset + file.size] !== 10) throw new Error('incomplete candidate blob');
+      const target = path.join(dest, file.name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, data.subarray(offset, offset + file.size), { flag: 'wx', mode: file.mode });
+      offset += file.size + 1;
+    }
+    start = end;
+  }
 }
 
 function repoFingerprint(repo: string): string {
@@ -402,12 +455,26 @@ export class TrustedExecutor {
   private readonly db: DatabaseSync;
   private readonly publicKeyPem: string;
   private readonly keyId: string;
-  private readonly witnessPath: string;
+  readonly witnessPath: string;
+  private readonly witnessTimeoutMs: number;
   private frozen = false;
   private readonly testSuites: Record<string, TestSuitePolicy>;
+  private readonly currentPolicyDigest: ExecutorOptions['currentPolicyDigest'];
   private readonly clock: () => number;
+  private readonly receiptGitTimeoutMs: number;
+  private readonly receiptGitCheck: NonNullable<ExecutorOptions['receiptGitCheck']>;
 
   constructor(opts: ExecutorOptions) {
+    const { sqliteBusyTimeoutMs = 8000, receiptGitTimeoutMs = 3000 } = opts;
+    if (!Number.isInteger(sqliteBusyTimeoutMs) || sqliteBusyTimeoutMs < 201 || sqliteBusyTimeoutMs > 0x7fffffff)
+      throw new RangeError('sqliteBusyTimeoutMs must be an integer between 201 and 2147483647');
+    if (!Number.isInteger(receiptGitTimeoutMs) || receiptGitTimeoutMs <= 0 || sqliteBusyTimeoutMs - receiptGitTimeoutMs < 200)
+      throw new RangeError('receiptGitTimeoutMs must be a positive integer at least 200 ms below sqliteBusyTimeoutMs');
+    // Reserve 100 ms for verification, scheduling and COMMIT/ROLLBACK. Split
+    // the remaining headroom across the two witness reservations in Step D.
+    this.witnessTimeoutMs = Math.floor((sqliteBusyTimeoutMs - receiptGitTimeoutMs - 100) / 2);
+    this.receiptGitTimeoutMs = receiptGitTimeoutMs;
+    this.receiptGitCheck = opts.receiptGitCheck ?? ((repo, timeoutMs) => gitSync(repo, ['rev-parse', 'HEAD'], {}, timeoutMs));
     this.dbPath = path.resolve(opts.dbPath);
     this.workRoot = path.resolve(opts.workRoot);
     assertPublicPem(opts.publicKeyPem);
@@ -415,11 +482,12 @@ export class TrustedExecutor {
     this.keyId = keyIdOf(opts.publicKeyPem);
     this.witnessPath = path.resolve(opts.witnessPath ?? path.join(path.dirname(opts.dbPath), DEFAULT_WITNESS_FILENAME));
     this.testSuites = structuredClone(opts.testSuites ?? {});
+    this.currentPolicyDigest = opts.currentPolicyDigest;
     this.clock = opts.clock ?? (() => Date.now());
     fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
     this.db = new DatabaseSync(opts.dbPath);
     this.db.exec('PRAGMA foreign_keys = ON');
-    this.db.exec('PRAGMA busy_timeout = 5000');
+    this.db.exec(`PRAGMA busy_timeout = ${sqliteBusyTimeoutMs}`);
     this.db.exec(`PRAGMA journal_mode = ${opts.journalMode === 'WAL' ? 'WAL' : 'DELETE'}`);
     this.db.exec('PRAGMA synchronous = FULL');
     this.db.exec(SCHEMA);
@@ -432,6 +500,7 @@ export class TrustedExecutor {
         ['receipts', 'tree_sha', 'TEXT'], ['receipts', 'diff_sha256', 'TEXT'],
         ['source_revisions', 'latest_revision', 'INTEGER NOT NULL DEFAULT 1'],
         ['approval_context', 'source_revision', 'INTEGER NOT NULL DEFAULT 1'],
+        ['approval_context', 'policy_digest', 'TEXT'],
       ]) {
         if (this.db.prepare(`PRAGMA table_info(${table})`).all().some(r => r.name === column)) continue;
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -439,7 +508,11 @@ export class TrustedExecutor {
       }
       if (migrated) this.writeWitness(this.checkpointSeq());
       this.db.exec('COMMIT');
-    } catch { this.frozen = true; this.db.exec('ROLLBACK'); this.persistFreeze(); }
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      if (isSqliteBusy(err)) { this.db.close(); throw err; }
+      this.frozen = true; this.persistFreeze();
+    }
   }
 
   close(): void { this.db.close(); }
@@ -461,14 +534,14 @@ export class TrustedExecutor {
   }
 
   /** Short BEGIN IMMEDIATE transaction. fn returns {write:false} to roll back without bumping the checkpoint. */
-  private txn<T>(fn: () => { write: boolean; value: T }, opts: { allowFrozen?: boolean } = {}): T {
+  private txn<T>(fn: (witness: JournalWitness) => { write: boolean; value: T }, opts: { allowFrozen?: boolean } = {}): T {
     this.db.exec('BEGIN IMMEDIATE');
     let seq = -1;
     let value: T;
     try {
       if (!opts.allowFrozen && this.writesFrozen()) throw new FrozenError();
-      this.verifyJournal();
-      const r = fn();
+      const witness = this.verifyJournal();
+      const r = fn(witness);
       value = r.value;
       if (r.write) {
         this.db.prepare("UPDATE journal_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'checkpoint_seq'").run();
@@ -490,7 +563,7 @@ export class TrustedExecutor {
   }
 
   /** Caller holds BEGIN IMMEDIATE through the witness and commitment checks. */
-  private verifyJournal(): void {
+  private verifyJournal(): JournalWitness {
     try {
       if (String((this.db.prepare('PRAGMA integrity_check').get() as Row).integrity_check) !== 'ok') throw new Error('integrity');
       const seq = this.checkpointSeq();
@@ -499,25 +572,28 @@ export class TrustedExecutor {
       if (entries.length !== seq || !verifyAuditChain(entries, seq === 0 ? { allowEmpty: true } : undefined).ok) throw new Error('audit');
       const head = entries.length ? entries[entries.length - 1].entryHash : GENESIS_HASH;
       if (this.meta('audit_head_hash') !== head) throw new Error('audit head');
-      let witness: { checkpointSeq: number; auditHeadHash: string; stateCommitmentHash: string };
-      try { witness = JSON.parse(fs.readFileSync(this.witnessPath, 'utf8')); }
-      catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || seq !== 0 || entries.length !== 0 || this.meta('writes_frozen') !== '0' || COMMITTED_TABLES.some(table => Number((this.db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as Row).n) !== 0)) throw e;
-        this.writeWitness(0);
-        return;
+      const witness = readExecutorWitness(this.witnessPath, this.witnessTimeoutMs);
+      if (!witness) {
+        if (seq !== 0 || entries.length !== 0 || this.meta('writes_frozen') !== '0' || COMMITTED_TABLES.some(table => Number((this.db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as Row).n) !== 0)) throw new Error('missing witness');
+        return this.writeWitness(0);
       }
-      if (!witness || !Number.isSafeInteger(witness.checkpointSeq) || witness.checkpointSeq < 0 || !/^[0-9a-f]{64}$/.test(witness.auditHeadHash) || witness.checkpointSeq !== seq || witness.auditHeadHash !== head || witness.stateCommitmentHash !== stateCommitmentHash(this.db)) throw new Error('witness mismatch');
-    } catch { this.frozen = true; throw new FrozenError(); }
+      if (!Number.isSafeInteger(witness.checkpointSeq) || witness.checkpointSeq < 0 || !/^[0-9a-f]{64}$/.test(witness.auditHeadHash) || witness.checkpointSeq !== seq || witness.auditHeadHash !== head || witness.stateCommitmentHash !== stateCommitmentHash(this.db)) throw new Error('witness mismatch');
+      return witness;
+    } catch (err) {
+      if (isSqliteBusy(err)) throw err;
+      this.frozen = true; throw new FrozenError();
+    }
   }
 
-  private writeWitness(seq: number): void {
-    const tmp = `${this.witnessPath}.${randomUUID()}.tmp`;
-    fs.mkdirSync(path.dirname(this.witnessPath), { recursive: true });
+  private writeWitness(seq: number): JournalWitness {
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ checkpointSeq: seq, auditHeadHash: this.meta('audit_head_hash'), stateCommitmentHash: stateCommitmentHash(this.db) }), { flag: 'wx' });
-      fs.renameSync(tmp, this.witnessPath);
-    } catch { this.frozen = true; throw new FrozenError(); }
-    finally { fs.rmSync(tmp, { force: true }); }
+      const witness = { checkpointSeq: seq, auditHeadHash: this.meta('audit_head_hash'), stateCommitmentHash: stateCommitmentHash(this.db) };
+      writeExecutorWitness(this.witnessPath, witness, this.witnessTimeoutMs);
+      return witness;
+    } catch (err) {
+      if (isSqliteBusy(err)) throw err;
+      this.frozen = true; throw new FrozenError();
+    }
   }
 
   private audit(event: string, actor: string, payload: unknown, nowMs: number): void {
@@ -556,7 +632,7 @@ export class TrustedExecutor {
   }
 
   // ---------- approvals ----------
-  recordApproval(a: { signedClaim: SignedApprovalClaim; publicKeyPem: string; expected: ApprovalExpectation; nowMs: number; proposal?: ProposalRevision & { projectId?: string; sourceId?: string }; projectId?: string; sourceId?: string; sourceRevision?: number; supersedeSameRevision?: boolean; metadata?: { projectId: string; sourceId: string; sourceRevision?: number } }):
+  recordApproval(a: { signedClaim: SignedApprovalClaim; publicKeyPem: string; expected: ApprovalExpectation; nowMs: number; policyDigest?: string; proposal?: ProposalRevision & { projectId?: string; sourceId?: string }; projectId?: string; sourceId?: string; sourceRevision?: number; supersedeSameRevision?: boolean; metadata?: { projectId: string; sourceId: string; sourceRevision?: number } }):
     { ok: true; approvalId: string } | { ok: false; code: string; reason?: string } {
     let kid: string;
     try { kid = keyIdOf(a.publicKeyPem); } catch { return { ok: false, code: 'APPROVAL_REJECTED', reason: 'unknown_key' }; }
@@ -586,8 +662,9 @@ export class TrustedExecutor {
           return { write: false, value: { ok: false, code: 'COMPETING_REVISION_PROPOSAL' } };
         this.db.prepare('INSERT INTO approvals (approval_id, run_id, digest, nonce, action, claim_json, signature, key_id, issued_at, expires_at, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
           .run(c.approvalId, c.runId, c.digest, c.nonce, c.action, JSON.stringify(c), a.signedClaim.signature, c.keyId, c.issuedAt, c.expiresAt, a.nowMs);
-        this.db.prepare('INSERT INTO approval_context (approval_id,project_id,source_id,proposal_expires_at,source_revision) VALUES (?,?,?,?,?)')
-          .run(c.approvalId, project || null, source || null, a.proposal ? Date.parse(a.proposal.expiresAt) : null, revision);
+        // The external witness commits this binding in the same transaction as the signed claim.
+        this.db.prepare('INSERT INTO approval_context (approval_id,project_id,source_id,proposal_expires_at,source_revision,policy_digest) VALUES (?,?,?,?,?,?)')
+          .run(c.approvalId, project || null, source || null, a.proposal ? Date.parse(a.proposal.expiresAt) : null, revision, a.policyDigest ?? null);
         const superseded: string[] = [];
         if (project && source) {
           const rows = this.db.prepare(`INSERT INTO revocations (approval_id, reason, actor, revoked_at)
@@ -634,6 +711,17 @@ export class TrustedExecutor {
     return !this.db.prepare('SELECT 1 FROM source_revisions WHERE project_id=? AND source_id=? AND latest_digest=? AND latest_revision=?').get(project, source, digest, revision);
   }
 
+  private approvalPolicyError(proposal: ProposalRevision | undefined, claim: SignedApprovalClaim['claim'], recorded: unknown): string | null {
+    if (!this.currentPolicyDigest && recorded === null) return null; // Unmanaged v1 executor.
+    if (!proposal || !this.currentPolicyDigest) return 'Approval policy or proposal is unavailable';
+    try {
+      const current = this.currentPolicyDigest({ proposal, action: claim.action }, (claim.expiresAt - claim.issuedAt) / 1000);
+      return current === recorded ? null : 'Effective policy changed or is unavailable; obtain a new approval';
+    } catch (e) {
+      return e instanceof Error && e.message ? e.message : 'Policy check failed';
+    }
+  }
+
   /** Re-verifies the stored approval against the TRUSTED key (never the DB copy of any key). */
   private checkApproval(req: ApplyRequest, nowMs: number): { ok: true; approvalId: string } | { ok: false; code: ApplyFailureCode; detail: string } {
     if (!(Date.parse(req.proposal.expiresAt) > nowMs)) return { ok: false, code: 'PROPOSAL_EXPIRED', detail: 'proposal expired' };
@@ -648,6 +736,8 @@ export class TrustedExecutor {
     const signed: SignedApprovalClaim = { claim: JSON.parse(String(row.claim_json)), signature: String(row.signature) };
     const v = verifyApprovalClaim(signed, this.publicKeyPem, { runId: req.runId, digest: req.digest, nonce: req.nonce, action: req.action, keyId: this.keyId }, nowMs, { revokedApprovalIds: this.revokedIds() });
     if (!v.ok) return { ok: false, code: v.reason === 'revoked' ? 'APPROVAL_REVOKED' : 'APPROVAL_REJECTED', detail: v.reason };
+    const policyError = this.approvalPolicyError(req.proposal, v.claim, context.policy_digest);
+    if (policyError) return { ok: false, code: 'APPROVAL_REJECTED', detail: policyError };
     return { ok: true, approvalId: v.claim.approvalId };
   }
 
@@ -662,12 +752,17 @@ export class TrustedExecutor {
         return Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
       };
       const proposal = defined(req.proposal);
+      // Reject malformed or hidden fields before JSON capture can discard them.
+      try { parsePatchBinding(proposal.policy); }
+      catch { return { ok: false, code: 'INVALID_PATCH_BINDING' }; }
       for (const key of ['limits', 'policy']) {
         const value = proposal[key];
         if (value && typeof value === 'object' && !Array.isArray(value)) proposal[key] = defined(value);
       }
       req = JSON.parse(canonicalJson({ ...defined(req), policy: defined(req.policy), proposal })) as ApplyRequest;
     } catch { return { ok: false, code: 'APPROVAL_REJECTED', detail: 'invalid request' }; }
+    const verified = verifyPatchMatchesBinding(req.proposal, req.patch);
+    if (!verified.ok) return verified;
     if (!proposalSource(req.proposal, req)) return { ok: false, code: 'INVALID_SOURCE_BINDING' };
     if (req.action !== 'apply_local_patch') return { ok: false, code: 'NON_WRITE_ACTION' };
     let proposalPolicy: PathPolicy;
@@ -680,27 +775,37 @@ export class TrustedExecutor {
       proposalPolicy = { allow: proposal.allowedPaths, ...(policy && typeof policy === 'object' && Array.isArray(policy.deny) ? { deny: policy.deny as string[] } : {}), ...(policy && typeof policy === 'object' && Array.isArray(policy.override) ? { override: policy.override as string[] } : {}), ...(limits && typeof limits === 'object' ? Object.fromEntries(['maxFiles', 'maxBytes', 'maxLines'].filter(k => typeof limits[k] === 'number').map(k => [k, limits[k]])) : {}) };
       if (canonicalJson(req.policy) !== canonicalJson(proposalPolicy)) throw new Error('proposal policy mismatch');
     } catch (e) { return { ok: false, code: 'APPROVAL_REJECTED', detail: (e as Error).message }; }
-    const nowMs = this.clock();
     const actor = req.actor ?? 'trusted-executor';
     const hook = (s: FaultStage) => { options.faultHook?.(s); };
     const patchHash = sha256Hex(req.patch);
     let intentId: string | undefined;
     let workspace = '';
     try {
-      this.verifyJournalForRead();
-      // Replay: an already-finished identical (digest, action) returns the receipt with zero writes.
-      const prior = this.getIntentByDigest(req.digest, req.action);
-      if (prior) {
-        const rc = this.getReceipt(prior.intent_id);
-        if (rc && prior.status === 'done' && rc.patchHash === patchHash && rc.baseSha === req.baseSha) {
-          const ck = this.checkApproval(req, this.clock());
-          if (ck.ok) return { ok: true, replayed: true, receipt: rc };
-        }
-      }
-      if (this.writesFrozen()) return { ok: false, code: 'WRITES_FROZEN' };
+      // Both lookup paths run under the same reservation as witness verification.
+      const replay = (intent: IntentRow): ApplyResult => {
+        const receipt = this.getReceipt(intent.intent_id);
+        const conflict = { ok: false, code: 'RECEIPT_CONFLICT' } as const;
+        if (!receipt || intent.run_id !== req.runId || intent.project_id !== req.projectId ||
+            intent.base_sha !== req.baseSha || intent.patch_hash !== patchHash ||
+            receipt.baseSha !== req.baseSha || receipt.patchHash !== patchHash ||
+            receipt.digest !== req.digest || receipt.action !== req.action) return conflict;
+        try {
+          if (pathKey(intent.target_repo) !== pathKey(fs.realpathSync.native(req.targetRepo))) return conflict;
+        } catch { return conflict; }
+        const ck = this.checkApproval(req, this.clock());
+        if (!ck.ok) return ck.code === 'APPROVAL_NOT_FOUND' ? conflict : ck;
+        if (intent.approval_id !== ck.approvalId) return conflict;
+        return { ok: true, replayed: true, receipt };
+      };
+      const prior = this.txn(() => {
+        const intent = this.getIntentByDigest(req.digest, req.action);
+        return { write: false, value: intent?.status === 'done' ? replay(intent) : undefined };
+      });
+      if (prior) return prior;
 
       // Preflight outside any DB transaction (sync so that reserve is atomic w.r.t. concurrent callers).
       if (!SHA_RE.test(req.baseSha)) return { ok: false, code: 'BASE_CHANGED', detail: 'malformed baseSha' };
+      req.targetRepo = fs.realpathSync.native(req.targetRepo);
       const head = gitSync(req.targetRepo, ['rev-parse', 'HEAD']).trim();
       if (head !== req.baseSha) return { ok: false, code: 'BASE_CHANGED', detail: `HEAD ${head} != ${req.baseSha}` };
       const existing = gitSync(req.targetRepo, ['ls-tree', '-r', '-z', '--name-only', req.baseSha]).split('\0').filter(Boolean);
@@ -709,18 +814,20 @@ export class TrustedExecutor {
       const pv = validateUnifiedPatch(req.patch, proposalPolicy, existing);
       if (!pv.ok) return { ok: false, code: 'PATCH_REJECTED', detail: pv.errors.join(';') };
       const patchPaths = pv.paths;
+      if (verified.binding && canonicalJson([...patchPaths].sort()) !== canonicalJson(verified.binding.touchedPaths))
+        return { ok: false, code: 'PATCH_BINDING_MISMATCH' };
 
       hook('before_reserve');
 
       // Step A: verify + atomically reserve intent and project lock.
       workspace = '';
       const A = this.txn<ApplyResult | { ok: 'reserved'; intentId: string; approvalId: string }>(() => {
-        const ck = this.checkApproval(req, this.clock());
-        if (!ck.ok) return { write: false, value: { ok: false, code: ck.code, detail: ck.detail } };
         const ex = this.getIntentByDigest(req.digest, req.action);
+        if (ex?.status === 'done') return { write: false, value: replay(ex) };
+        const nowMs = this.clock();
+        const ck = this.checkApproval(req, nowMs);
+        if (!ck.ok) return { write: false, value: { ok: false, code: ck.code, detail: ck.detail } };
         if (ex) {
-          const rc = this.getReceipt(ex.intent_id);
-          if (rc && ex.status === 'done' && rc.patchHash === patchHash && rc.baseSha === req.baseSha) return { write: false, value: { ok: true, replayed: true, receipt: rc } };
           return { write: false, value: { ok: false, code: 'RECONCILIATION_REQUIRED', detail: `intent ${ex.intent_id} is ${ex.status}`, intentId: ex.intent_id } };
         }
         const lock = this.db.prepare('SELECT intent_id FROM project_locks WHERE project_id = ?').get(req.projectId) as Row | undefined;
@@ -745,7 +852,8 @@ export class TrustedExecutor {
       const headB = gitSync(req.targetRepo, ['rev-parse', 'HEAD']).trim();
       const id1 = intentId;
       const B = this.txn<ApplyResult | { ok: 'started' }>(() => {
-        const ck = this.checkApproval(req, this.clock());
+        const nowMs = this.clock();
+        const ck = this.checkApproval(req, nowMs);
         const fail = !ck.ok ? { code: ck.code, detail: ck.detail } : headB !== req.baseSha ? { code: 'BASE_CHANGED' as ApplyFailureCode, detail: `HEAD ${headB}` } : null;
         if (fail) {
           this.transition(id1, req.projectId, 'reserved', "status = 'canceled', finished_at = ?", [nowMs]);
@@ -761,8 +869,12 @@ export class TrustedExecutor {
 
       hook('after_start');
       const requireCurrentApproval = () => {
-        const ck = this.checkApproval(req, this.clock());
-        if (ck.ok) return;
+        const nowMs = this.clock();
+        const ck = this.checkApproval(req, nowMs);
+        if (ck.ok) {
+          if (ck.approvalId !== A.approvalId) throw new LateRevoked();
+          return nowMs;
+        }
         if (ck.code === 'PROPOSAL_EXPIRED') throw new ProposalExpired();
         if (ck.detail === 'superseded_by_newer_revision') throw new Superseded(ck.detail);
         throw new LateRevoked();
@@ -781,11 +893,12 @@ export class TrustedExecutor {
       if ((await git(workspace, ['remote'])).trim() !== '') throw new Error('remotes not stripped');
       for (const p of patchPaths) assertSafeRealPath(workspace, p);
       await git(workspace, ['apply', '--check', '--whitespace=nowarn', '-'], req.patch);
+      requireCurrentApproval();
       await git(workspace, ['apply', '--whitespace=nowarn', '-'], req.patch);
       for (const p of patchPaths) assertSafeRealPath(workspace, p);
       this.txn(() => {
         this.transition(id1, req.projectId, 'started', "status = 'written'", []);
-        this.audit('intent.written', actor, { intentId: id1 }, nowMs);
+        this.audit('intent.written', actor, { intentId: id1 }, this.clock());
         return { write: true, value: undefined };
       });
 
@@ -796,6 +909,8 @@ export class TrustedExecutor {
       await git(workspace, ['add', '-A', '-f']);
       const raw = parseRaw(await git(workspace, ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-abbrev', req.baseSha]));
       if (raw.length === 0) throw new Error('empty candidate diff');
+      if (verified.binding && canonicalJson(raw.map(e => e.path).sort()) !== canonicalJson(verified.binding.touchedPaths))
+        throw new Error('candidate paths differ from patch binding');
       const allowed = new Set(patchPaths);
       for (const e of raw) {
         if (!allowed.has(e.path)) throw new Error(`unauthorized path in diff: ${e.path}`);
@@ -833,8 +948,15 @@ export class TrustedExecutor {
       // Step D: receipt, done, release lock.
       const receipt = this.txn<Receipt>(() => {
         requireCurrentApproval();
-        if (gitSync(req.targetRepo, ['rev-parse', 'HEAD']).trim() !== req.baseSha) throw new Error('target HEAD moved before receipt');
+        // Keep the final HEAD check under BEGIN IMMEDIATE. Its timeout must be strictly
+        // below busy_timeout, leaving the difference (5 s by default) for journal
+        // verification, scheduling and commit/rollback before a peer stops waiting.
+        const started = performance.now();
+        const head = this.receiptGitCheck(req.targetRepo, this.receiptGitTimeoutMs);
+        if (performance.now() - started >= this.receiptGitTimeoutMs) throw new Error('receipt Git check timed out');
+        if (head.trim() !== req.baseSha) throw new Error('target HEAD moved before receipt');
         const receiptId = randomUUID();
+        const nowMs = requireCurrentApproval();
         this.db.prepare('INSERT INTO receipts (receipt_id, intent_id, digest, action, generation, patch_hash, base_sha, candidate_sha, diff_hash, workspace_id, workspace_path, created_at, tree_sha, diff_sha256) VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?,?)')
           .run(receiptId, id1, req.digest, req.action, patchHash, req.baseSha, candidateSha, diffHash, path.basename(workspace), workspace, nowMs, treeSha, diffSha256);
         this.transition(id1, req.projectId, 'written', "status = 'done', candidate_sha = ?, diff_hash = ?, finished_at = ?", [candidateSha, diffHash, nowMs]);
@@ -853,7 +975,7 @@ export class TrustedExecutor {
           const current = this.getIntent(id);
           if (!current || !['reserved', 'started', 'written'].includes(current.status)) throw new Error('invalid intent state');
           this.transition(id, current.project_id, current.status, "status = 'unknown'", []);
-          this.audit('intent.unknown', actor, { intentId: id, error: (e as Error).message.slice(0, 300) }, nowMs);
+          this.audit('intent.unknown', actor, { intentId: id, error: (e as Error).message.slice(0, 300) }, this.clock());
           return { write: true, value: undefined };
         });
       } catch { /* best effort; lock stays held either way */ }
@@ -877,26 +999,32 @@ export class TrustedExecutor {
         if (receipt.digest !== params.expectedDigest || intent.digest !== receipt.digest ||
             pathKey(intent.target_repo) !== pathKey(params.targetRepo) || receipt.baseSha !== params.expectedBaseSha)
           return { write: false, value: fail('RECEIPT_MISMATCH') };
-        const row = this.db.prepare('SELECT * FROM approvals JOIN approval_context USING (approval_id) WHERE approval_id=?').get(intent.approval_id);
-        if (!row) return { write: false, value: fail('APPROVAL_NOT_FOUND') };
-        const now = params.nowMs ?? this.clock();
-        const v = verifyApprovalClaim({ claim: JSON.parse(String(row.claim_json)), signature: String(row.signature) }, this.publicKeyPem,
-          { runId: intent.run_id, digest: intent.digest, action: intent.action, nonce: String(row.nonce), keyId: this.keyId }, now,
-          { revokedApprovalIds: this.revokedIds() });
-        if (!v.ok) return { write: false, value: fail(v.reason === 'revoked' ? 'APPROVAL_REVOKED' : 'APPROVAL_REJECTED', v.reason) };
-        if (row.project_id !== intent.project_id || !validSource(row.source_id, row.source_revision) ||
-            (params.sourceId !== undefined && params.sourceId !== row.source_id) ||
-            (params.sourceRevision !== undefined && params.sourceRevision !== row.source_revision))
-          return { write: false, value: fail('INVALID_SOURCE_BINDING') };
-        if (params.proposal !== undefined) {
-          const source = proposalSource(params.proposal, params);
-          if (!source || source.sourceId !== row.source_id || source.sourceRevision !== row.source_revision)
-            return { write: false, value: fail('INVALID_SOURCE_BINDING') };
-          if (computeProposalDigest(params.proposal) !== intent.digest)
-            return { write: false, value: fail('RECEIPT_MISMATCH') };
-        }
-        if (this.superseded(intent.project_id, row.source_id as string, intent.digest, Number(row.source_revision))) return { write: false, value: fail('APPROVAL_REVOKED', 'superseded_by_newer_revision') };
-        if (!(Number(row.proposal_expires_at) > now)) return { write: false, value: fail('PROPOSAL_EXPIRED') };
+        const requireCurrentApproval = () => {
+          const row = this.db.prepare('SELECT * FROM approvals JOIN approval_context USING (approval_id) WHERE approval_id=?').get(intent.approval_id);
+          if (!row) return fail('APPROVAL_NOT_FOUND');
+          const now = Math.max(this.clock(), params.nowMs ?? -Infinity);
+          const v = verifyApprovalClaim({ claim: JSON.parse(String(row.claim_json)), signature: String(row.signature) }, this.publicKeyPem,
+            { runId: intent.run_id, digest: intent.digest, action: intent.action, nonce: String(row.nonce), keyId: this.keyId }, now,
+            { revokedApprovalIds: this.revokedIds() });
+          if (!v.ok) return fail(v.reason === 'revoked' ? 'APPROVAL_REVOKED' : 'APPROVAL_REJECTED', v.reason);
+          if (row.project_id !== intent.project_id || !validSource(row.source_id, row.source_revision) ||
+              (params.sourceId !== undefined && params.sourceId !== row.source_id) ||
+              (params.sourceRevision !== undefined && params.sourceRevision !== row.source_revision))
+            return fail('INVALID_SOURCE_BINDING');
+          if (params.proposal !== undefined) {
+            const source = proposalSource(params.proposal, params);
+            if (!source || source.sourceId !== row.source_id || source.sourceRevision !== row.source_revision)
+              return fail('INVALID_SOURCE_BINDING');
+            if (computeProposalDigest(params.proposal) !== intent.digest)
+              return fail('RECEIPT_MISMATCH');
+          }
+          const policyError = this.approvalPolicyError(params.proposal, v.claim, row.policy_digest);
+          if (policyError) return fail('APPROVAL_REJECTED', policyError);
+          if (this.superseded(intent.project_id, row.source_id as string, intent.digest, Number(row.source_revision))) return fail('APPROVAL_REVOKED', 'superseded_by_newer_revision');
+          if (!(Number(row.proposal_expires_at) > now)) return fail('PROPOSAL_EXPIRED');
+        };
+        const denied = requireCurrentApproval();
+        if (denied) return { write: false, value: denied };
         let head;
         try { head = gitSync(params.targetRepo, ['rev-parse', 'HEAD']).trim(); } catch { head = null; }
         if (head !== params.expectedBaseSha) return { write: false, value: fail('BASE_SHA_MOVED') };
@@ -913,7 +1041,10 @@ export class TrustedExecutor {
               binaryDiffHash(ws, params.expectedBaseSha, receipt.candidateSha) !== receipt.diffSha256)
             return { write: false, value: fail('CANDIDATE_STALE') };
         } catch { return { write: false, value: fail('CANDIDATE_STALE') }; }
-        return { write: false, value: { ok: true, receipt, auditHeadHash: this.meta('audit_head_hash'), stateCommitmentHash: stateCommitmentHash(this.db) } };
+        const commitment = stateCommitmentHash(this.db);
+        const expired = requireCurrentApproval();
+        if (expired) return { write: false, value: expired };
+        return { write: false, value: { ok: true, receipt, auditHeadHash: this.meta('audit_head_hash'), stateCommitmentHash: commitment } };
       });
     } catch { return fail('WRITES_FROZEN'); }
   }
@@ -943,13 +1074,23 @@ export class TrustedExecutor {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'executor-test-'));
     try {
       const candidateDir = path.join(tmp, 'candidate');
-      await git(tmp, ['clone', '--no-hardlinks', '--no-checkout', '--local', '--', receipt.workspacePath, candidateDir]);
-      await git(candidateDir, ['checkout', '--detach', receipt.candidateSha]);
+      exportCandidate(receipt, candidateDir);
       assertSafeRealPath(candidateDir, pol.entrypoint);
+      const runtime = path.join(tmp, 'runtime');
+      fs.mkdirSync(runtime);
+      const copy = path.join(runtime, 'test-reporter.mjs');
+      fs.copyFileSync(reporter, copy, fs.constants.COPYFILE_EXCL);
+      if (sha256Hex(fs.readFileSync(copy)) !== runnerToolSha256) throw new Error('reporter hash mismatch');
+      const adapter = path.join(runtime, 'windows-reporter.mjs');
+      if (process.platform === 'win32') fs.writeFileSync(adapter, windowsTestReporter, { flag: 'wx' });
       const args = pol.args.filter((arg, i, all) => arg !== '--test-reporter' && !arg.startsWith('--test-reporter=') && !(i > 0 && all[i - 1] === '--test-reporter'));
       const testIndex = args.indexOf('--test');
-      args.splice(testIndex + 1, 0, `--test-reporter=${pathToFileURL(reporter).href}`);
-      const r = await runProc(process.execPath, args, { cwd: candidateDir, env: buildScrubbedEnv(process.env), timeoutMs: pol.timeoutMs, maxBytes: pol.maxOutputBytes });
+      args.splice(testIndex + 1, 0, '--test-reporter=' + pathToFileURL(process.platform === 'win32' ? adapter : copy).href);
+      const r = await runIsolated({
+        cmd: process.execPath, args, workDir: candidateDir, readOnly: [runtime], env: {}, network: false,
+        stateDir: path.dirname(this.dbPath), projectDir: this.getIntent(receipt.intentId)?.target_repo,
+        timeoutMs: pol.timeoutMs, maxOutputBytes: pol.maxOutputBytes,
+      });
       const output = r.stdout + '\n--stderr--\n' + r.stderr;
       const records: Array<{ type: string; name: string; nesting: number; testType: string | null; skip: boolean }> = [];
       let invalid = /Bail out!/i.test(output);
@@ -964,11 +1105,15 @@ export class TrustedExecutor {
       const leaves = records.filter((r, index) => r.testType === 'test' && !(index > 0 && records[index - 1].nesting > r.nesting));
       const names = leaves.map(r => r.name);
       const passedNames = leaves.filter(r => r.type === 'test:pass' && !r.skip).map(r => r.name);
-      const failed = leaves.filter(r => r.type === 'test:fail' && !r.skip).length;
+      const failedTests = leaves.filter(r => r.type === 'test:fail' && !r.skip).map(r => r.name).sort();
+      const failed = failedTests.length;
       const skipped = records.filter(r => r.skip).length;
       const complete = !invalid && r.code === 0 && !r.timedOut && !r.truncated && leaves.length > 0 && failed === 0 && skipped === 0 && required.every(n => passedNames.includes(n));
-      return { suiteId: a.suiteId, candidateSha: receipt.candidateSha, patchHash: receipt.patchHash, generation: 1, exitCode: r.code, complete, total: leaves.length, passed: passedNames.length, failed, skipped, executedTests: names, runnerToolSha256, outputHash: sha256Hex(output), timedOut: r.timedOut, truncated: r.truncated };
-    } finally { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); }
+      return { suiteId: a.suiteId, candidateSha: receipt.candidateSha, patchHash: receipt.patchHash, generation: 1, exitCode: r.code, complete, invalid, total: leaves.length, passed: passedNames.length, failed, skipped, failedTests, executedTests: names, runnerToolSha256, outputHash: sha256Hex(output), timedOut: r.timedOut, truncated: r.truncated };
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); }
+      catch (error) { throw Object.assign(error as Error, { stage: 'cleanup' }); }
+    }
   }
 
   // ---------- fenced reconciliation ----------
@@ -1053,13 +1198,27 @@ export class TrustedExecutor {
   }
 
   // ---------- backup / restore ----------
-  async backupJournal(destPath: string): Promise<{ path: string; checkpointSeq: number; auditHeadHash: string; stateCommitmentHash: string }> {
+  /** Retry only when a verified writer has advanced past the snapshot (five attempts by default). */
+  async backupJournal(destPath: string, { maxAttempts = 5 }: { maxAttempts?: number } = {}): Promise<JournalWitness & { path: string }> {
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new RangeError('maxAttempts must be a positive integer');
     const requested = path.resolve(destPath);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const result = this.backupAttempt(requested);
+      if (result) return result;
+      if (attempt < maxAttempts) await delay(10);
+    }
+    throw Object.assign(new Error(`backup witness mismatch after concurrent write retries (${maxAttempts} attempts)`),
+      { code: 'BACKUP_CONCURRENT_WRITE' });
+  }
+
+  private backupAttempt(requested: string): (JournalWitness & { path: string }) | undefined {
     if (process.platform === 'win32' && requested.slice(path.parse(requested).root.length).split(path.sep).some(part => /[. ]$|:/.test(part)))
       throw new Error('unsafe backup path');
     assertSafePathNoSymlinks(requested);
     const dest = canonicalBackupPath(requested);
-    const protectedPaths = [this.dbPath, this.witnessPath, this.dbPath + '-wal', this.dbPath + '-shm', this.dbPath + '-journal'];
+    const witnesses = [this.witnessPath, runWitnessPath(this.witnessPath)];
+    const protectedPaths = [this.dbPath, ...witnesses, ...witnesses.map(p => p + '.lock')]
+      .flatMap(p => ['', '-wal', '-shm', '-journal'].map(suffix => p + suffix));
     if (protectedPaths.some(p => pathKey(canonicalBackupPath(path.resolve(p))) === pathKey(dest))) throw new Error('protected journal path');
     const stateDir = fs.realpathSync.native(path.dirname(this.dbPath));
     const backups = path.join(stateDir, 'backups');
@@ -1088,32 +1247,44 @@ export class TrustedExecutor {
     try {
       this.db.prepare('VACUUM INTO ?').run(tmp);
       const copy = new DatabaseSync(tmp, { readOnly: true });
-      let result;
+      let result: JournalWitness & { path: string };
       try {
         if (copy.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('backup integrity failure');
         const meta = copy.prepare('SELECT value FROM journal_meta WHERE key=?');
         const checkpointSeq = Number(meta.get('checkpoint_seq')?.value);
         const auditHeadHash = String(meta.get('audit_head_hash')?.value);
         const entries = readAuditEntries(copy);
-        if (entries.length !== checkpointSeq || !verifyAuditChain(entries, { allowEmpty: checkpointSeq === 0 }).ok ||
+        if (entries.length !== checkpointSeq || !verifyAuditChain(entries, checkpointSeq === 0 ? { allowEmpty: true } : undefined).ok ||
             auditHeadHash !== (entries.at(-1)?.entryHash ?? GENESIS_HASH)) throw new Error('backup audit failure');
         result = { path: dest, checkpointSeq, auditHeadHash, stateCommitmentHash: stateCommitmentHash(copy) };
-        const witness = JSON.parse(fs.readFileSync(this.witnessPath, 'utf8'));
-        if (checkpointSeq !== witness.checkpointSeq || auditHeadHash !== witness.auditHeadHash ||
-            result.stateCommitmentHash !== witness.stateCommitmentHash) throw new Error('backup witness mismatch');
       } finally { copy.close(); }
-      checkDestination();
-      if (pathKey(canonicalBackupPath(dest)) !== pathKey(dest)) throw new Error('unsafe backup path change');
-      fs.renameSync(tmp, dest);
-      return result;
+      // Pin the exact witness verified by txn until publication. VACUUM and copy
+      // verification stay outside the lock. A higher checkpoint must extend our chain.
+      const published = this.txn(witness => {
+        if (witness.checkpointSeq > result.checkpointSeq) {
+          const prefix = result.checkpointSeq === 0 ? GENESIS_HASH :
+            this.db.prepare('SELECT entry_hash FROM audit_log WHERE seq = ?').get(result.checkpointSeq - 1)?.entry_hash;
+          if (prefix !== result.auditHeadHash) throw new Error('backup audit divergence');
+          return { write: false, value: false };
+        }
+        if (witness.checkpointSeq !== result.checkpointSeq || witness.auditHeadHash !== result.auditHeadHash ||
+            witness.stateCommitmentHash !== result.stateCommitmentHash) throw new Error('backup witness mismatch');
+        checkDestination();
+        if (pathKey(canonicalBackupPath(dest)) !== pathKey(dest)) throw new Error('unsafe backup path change');
+        fs.renameSync(tmp, dest);
+        return { write: false, value: true };
+      });
+      return published ? result : undefined;
     } finally { fs.rmSync(tmp, { force: true }); }
   }
 
   readWitness(): number {
-    try { return Number(JSON.parse(fs.readFileSync(this.witnessPath, 'utf8')).checkpointSeq); } catch { return 0; }
+    try { return Number(readExecutorWitness(this.witnessPath, this.witnessTimeoutMs)?.checkpointSeq ?? 0); } catch { return 0; }
   }
 }
 
+// A competing anchor publisher can exhaust its wait budget without corrupting either database.
+function isSqliteBusy(err: unknown): boolean { return (err as { errcode?: number })?.errcode === 5; }
 class FrozenError extends Error { constructor() { super('WRITES_FROZEN'); this.name = 'FrozenError'; } }
 class ProposalExpired extends Error {}
 class Superseded extends Error {}
@@ -1160,3 +1331,4 @@ export function verifyAndRestoreJournal(a: { snapshotPath: string; restoreDir: s
 }
 
 export { TrustedExecutor as ExecutorJournal };
+

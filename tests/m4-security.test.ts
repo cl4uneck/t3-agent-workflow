@@ -340,7 +340,7 @@ test('approval: zero-default clock skew, finite time fields, strict canonical ba
     const v = verifyApprovalClaim(x as never, keys.publicKeyPem, e, n, o);
     return v.ok ? 'ok' : v.reason;
   };
-  // With the default zero clock skew, a future-issued claim is rejected.
+  // PLAN §3.2: skew defaults to 0, so an early (future-issued) claim is ALWAYS rejected...
   const early = signApprovalClaim({ ...claim, issuedAt: now + 100 }, keys.privateKeyPem);
   assert.equal(reason(early), 'not_yet_valid');
   // ...unless an explicit positive skew is trusted.
